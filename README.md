@@ -37,6 +37,12 @@ element in the editor.
 | transform | change a value: pick from JSON, regex, split, replace, upper/lower case, trim, length |
 | wait | pause for a number of seconds or until a time of day (at most 1 hour) |
 
+In the editor each element type has its own icon, and its shape and palette icon are coloured by category: start
+(start, timer start), stop, decisions (if, else, switch), data & logic (set_data, transform, wait), integration
+(http_request, send_mail, receive_mail), AI, processes (call_process, for_each) and scripts (run_bash_ps, admin only).
+The **Legend** in the bottom-left corner of the canvas lists the colours. A colour set on a shape in the diagram
+overrides its category colour.
+
 What else is included:
 
 - **Dashboard:** host CPU, memory, load and disk; the server's own memory; run counts; running processes;
