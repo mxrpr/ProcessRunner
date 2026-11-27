@@ -481,6 +481,26 @@ app-editor {
   flex: 1;
   min-width: 0;
 }
+/* Palette and context-pad icons that bpmn-font lacks (RUNNER_TYPES icon), drawn with the geometry of the canvas icons
+   in editor/runner-renderer.ts: http's globe in its 18px icon box, switch's diamond with three lines in its 50px
+   gateway. diagram-js puts the class on the entry, so the :before fills the entry and masks a 1em icon in its centre,
+   in the entry's colour, as a bpmn-font glyph sits there. */
+.runner-icon-http::before,
+.runner-icon-switch::before {
+  content: '';
+  display: block;
+  width: 100%;
+  height: 100%;
+  background-color: currentColor;
+  mask: var(--runner-icon) center / 1em no-repeat;
+}
+.runner-icon-http {
+  --runner-icon: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'><path d='M1 9a8 8 0 1 0 16 0a8 8 0 1 0-16 0zM9 1a4 8 0 1 0 0 16a4 8 0 1 0 0-16zM1 9h16M2.2 5h13.6M2.2 13h13.6' fill='none' stroke='black' stroke-width='1.5'/></svg>");
+}
+/* The diamond's 50 units span 0.9em, as the diamond of the bpmn-font gateway glyphs. */
+.runner-icon-switch {
+  --runner-icon: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='-2.5 -2.5 55 55'><path d='M25 0L50 25L25 50L0 25z' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round'/><path d='M16 18h18M16 25h18M16 32h18' stroke='black' stroke-width='2.5'/></svg>");
+}
 /* The canvas takes focus on every click; show a ring only for keyboard focus. */
 /* Editor grid (see editor/grid-lines.ts); non-scaling keeps the lines 1px when zoomed. */
 .runner-grid-minor,

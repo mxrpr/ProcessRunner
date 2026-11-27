@@ -80,22 +80,50 @@ describe('IoPanel', () => {
     expect(emitted).toEqual([{ in: [{ name: 'to', source: 'data', value: '' }], out: [] }]);
   });
 
-  it('offers the calc source and explains the implicit outputs only for Set data', () => {
-    const { el, emitted, field } = create('set_data', {
+  it('shows Set data rows as values to set, without an Outputs card', () => {
+    const { el, emitted, button, field } = create('set_data', {
       in: [{ name: 'total', source: 'calc', value: '${a} * 2' }],
       out: [],
     });
+    const titles = [...el.querySelectorAll('summary')].map((s) => s.textContent?.trim());
+    expect(titles).toEqual(['Values to set']);
+    expect(el.textContent).toContain('Data key · Kind · Value');
+    expect(el.textContent).toContain('a row can use values set above it');
     const source = field('total: source') as unknown as HTMLSelectElement;
     expect(source.value).toBe('calc');
-    expect(el.textContent).toContain('each row is saved to the data key of its name');
-    expect(el.querySelector('[aria-label="New output name"]')).toBeNull();
+    expect([...source.options].map((o) => [o.value, o.textContent?.trim()])).toEqual([
+      ['text', 'value'],
+      ['data', 'copy of data key'],
+      ['calc', 'calculation'],
+    ]);
+    expect(field('New input name').placeholder).toBe('data key to set');
+    expect(button('Add input')).toBeUndefined();
+    field('New input name').value = 'vat';
+    button('Add value').click();
     source.value = 'text';
     source.dispatchEvent(new Event('change'));
-    expect(emitted).toEqual([{ in: [{ name: 'total', source: 'text', value: '' }], out: [] }]);
+    expect(emitted).toEqual([
+      {
+        in: [
+          { name: 'total', source: 'calc', value: '${a} * 2' },
+          { name: 'vat', source: 'text', value: '' },
+        ],
+        out: [],
+      },
+      { in: [{ name: 'total', source: 'text', value: '' }], out: [] },
+    ]);
+  });
 
-    const mail = create('send_mail', { in: [], out: [] });
-    const options = [...(mail.field('To: source') as unknown as HTMLSelectElement).options];
-    expect(options.map((o) => o.value)).toEqual(['text', 'data']);
+  it('keeps Inputs and Outputs and the text and data key sources for other elements', () => {
+    const { el, field } = create('send_mail', { in: [], out: [] });
+    const titles = [...el.querySelectorAll('summary')].map((s) => s.textContent?.trim());
+    expect(titles).toEqual(['Inputs', 'Outputs']);
+    expect(el.textContent).not.toContain('Data key · Kind · Value');
+    const options = [...(field('To: source') as unknown as HTMLSelectElement).options];
+    expect(options.map((o) => [o.value, o.textContent?.trim()])).toEqual([
+      ['text', 'text'],
+      ['data', 'data key'],
+    ]);
   });
 
   it('adds json: and header: outputs for HTTP and rejects a duplicate', () => {

@@ -112,7 +112,7 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     type: 'switch',
     bpmnType: 'bpmn:ExclusiveGateway',
     kind: 'switch',
-    icon: 'bpmn-icon-gateway-complex',
+    icon: 'runner-icon-switch',
     title: 'Switch (first true branch, else the default)',
     fields: [],
     inputs: [],
@@ -196,7 +196,7 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     type: 'http_request',
     bpmnType: 'bpmn:ServiceTask',
     kind: 'http',
-    icon: 'bpmn-icon-service',
+    icon: 'runner-icon-http',
     title: 'HTTP request',
     fields: ['timeoutSec', 'authSecret', 'authHeader', 'authPrefix'],
     inputs: [

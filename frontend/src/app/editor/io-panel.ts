@@ -16,12 +16,15 @@ interface OutputRow {
   fixed?: string;
 }
 
-/** Inputs and Outputs cards of the selected element; emits the whole new io on every edit. */
+/** Inputs and Outputs cards of the selected element (Set data: one Values to set card); emits the whole new io on every edit. */
 @Component({
   selector: 'app-io-panel',
   template: `
     <details class="settings-card" open>
-      <summary class="settings-card-title">Inputs</summary>
+      <summary class="settings-card-title">{{ def().assign ? 'Values to set' : 'Inputs' }}</summary>
+      @if (def().assign && inputRows().length) {
+        <p class="hint io-hint">Data key · Kind · Value</p>
+      }
       @for (p of inputRows(); track p.name) {
         <div class="io-param">
           <div class="io-head">
@@ -33,10 +36,14 @@ interface OutputRow {
                 (change)="setSource(p.name, $event)"
                 [disabled]="disabled()"
               >
-                <option value="text" [selected]="p.in.source === 'text'">text</option>
-                <option value="data" [selected]="p.in.source === 'data'">data key</option>
+                <option value="text" [selected]="p.in.source === 'text'">
+                  {{ def().assign ? 'value' : 'text' }}
+                </option>
+                <option value="data" [selected]="p.in.source === 'data'">
+                  {{ def().assign ? 'copy of data key' : 'data key' }}
+                </option>
                 @if (def().assign) {
-                  <option value="calc" [selected]="p.in.source === 'calc'">calc</option>
+                  <option value="calc" [selected]="p.in.source === 'calc'">calculation</option>
                 }
               </select>
             }
@@ -79,81 +86,84 @@ interface OutputRow {
           }
         </div>
       } @empty {
-        <p class="empty">No inputs.</p>
+        <p class="empty">{{ def().assign ? 'No values.' : 'No inputs.' }}</p>
+      }
+      @if (def().assign) {
+        <p class="hint io-hint">
+          Rows run top to bottom; a row can use values set above it. Calculation: + - * / % and ( )
+          with numbers and {{ '\${key}' }}.
+        </p>
       }
       @if (def().extraInputs && !disabled()) {
         <div class="row io-add">
           <input #newIn [placeholder]="extraInHint()" aria-label="New input name" />
-          <button class="btn btn-secondary btn-sm" (click)="addInput(newIn)">Add input</button>
-        </div>
-      }
-    </details>
-    <details class="settings-card" open>
-      <summary class="settings-card-title">Outputs</summary>
-      @if (def().assign) {
-        <p class="hint io-hint">
-          No mapping: each row is saved to the data key of its name, top to bottom, so a row sees
-          the values of the rows above it. calc: + - * / % and parentheses over numbers and
-          {{ '\${key}' }}.
-        </p>
-      } @else {
-        <p class="hint io-hint">Data key to save each output to; empty = not saved.</p>
-      }
-      @for (o of outputRows(); track $index) {
-        <div class="io-param">
-          <div class="io-head">
-            <span>{{ o.label }}</span>
-            @if (!o.fixed) {
-              <button
-                class="btn btn-ghost btn-sm"
-                [attr.aria-label]="'Remove output ' + o.label"
-                (click)="removeOutput(o.index)"
-                [disabled]="disabled()"
-              >
-                ✕
-              </button>
-            }
-          </div>
-          <input
-            list="io-data-keys"
-            placeholder="(not saved)"
-            [attr.aria-label]="o.label + ': data key'"
-            [value]="o.key"
-            (change)="setOutput(o, $event)"
-            [disabled]="disabled()"
-          />
-        </div>
-      }
-      @if (def().kv) {
-        <label class="check io-param">
-          <input
-            type="checkbox"
-            [checked]="saveAll()"
-            (change)="toggleAll($event)"
-            [disabled]="disabled()"
-          />
-          Save all key=value lines under their own names
-        </label>
-      }
-      @if ((def().kv || def().extraOutputs || def().outputPrefixes) && !disabled()) {
-        <div class="row io-add">
-          @if (prefixes().length) {
-            <select aria-label="New output kind" (change)="setPrefix($event)">
-              @for (p of prefixes(); track p) {
-                <option [value]="p" [selected]="p === prefix()">{{ p || 'callee key' }}</option>
-              }
-            </select>
-          }
-          <input #newOut [placeholder]="addOutHint()" aria-label="New output name" />
-          <button class="btn btn-secondary btn-sm" (click)="addOutput(newOut)">
-            {{ def().kv ? 'Add key=value output' : 'Add output' }}
+          <button class="btn btn-secondary btn-sm" (click)="addInput(newIn)">
+            {{ def().assign ? 'Add value' : 'Add input' }}
           </button>
         </div>
       }
-      @if (!outputRows().length && !def().kv && !def().extraOutputs && !def().assign) {
-        <p class="empty">No outputs.</p>
-      }
     </details>
+    <!-- Set data has no outputs: each row is saved to the data key of its name. -->
+    @if (!def().assign) {
+      <details class="settings-card" open>
+        <summary class="settings-card-title">Outputs</summary>
+        <p class="hint io-hint">Data key to save each output to; empty = not saved.</p>
+        @for (o of outputRows(); track $index) {
+          <div class="io-param">
+            <div class="io-head">
+              <span>{{ o.label }}</span>
+              @if (!o.fixed) {
+                <button
+                  class="btn btn-ghost btn-sm"
+                  [attr.aria-label]="'Remove output ' + o.label"
+                  (click)="removeOutput(o.index)"
+                  [disabled]="disabled()"
+                >
+                  ✕
+                </button>
+              }
+            </div>
+            <input
+              list="io-data-keys"
+              placeholder="(not saved)"
+              [attr.aria-label]="o.label + ': data key'"
+              [value]="o.key"
+              (change)="setOutput(o, $event)"
+              [disabled]="disabled()"
+            />
+          </div>
+        }
+        @if (def().kv) {
+          <label class="check io-param">
+            <input
+              type="checkbox"
+              [checked]="saveAll()"
+              (change)="toggleAll($event)"
+              [disabled]="disabled()"
+            />
+            Save all key=value lines under their own names
+          </label>
+        }
+        @if ((def().kv || def().extraOutputs || def().outputPrefixes) && !disabled()) {
+          <div class="row io-add">
+            @if (prefixes().length) {
+              <select aria-label="New output kind" (change)="setPrefix($event)">
+                @for (p of prefixes(); track p) {
+                  <option [value]="p" [selected]="p === prefix()">{{ p || 'callee key' }}</option>
+                }
+              </select>
+            }
+            <input #newOut [placeholder]="addOutHint()" aria-label="New output name" />
+            <button class="btn btn-secondary btn-sm" (click)="addOutput(newOut)">
+              {{ def().kv ? 'Add key=value output' : 'Add output' }}
+            </button>
+          </div>
+        }
+        @if (!outputRows().length && !def().kv && !def().extraOutputs) {
+          <p class="empty">No outputs.</p>
+        }
+      </details>
+    }
     @if (error()) {
       <p class="error" role="alert">{{ error() }}</p>
     }

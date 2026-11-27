@@ -148,7 +148,7 @@ python3 scripts/seed.py http://127.0.0.1:8080 admin '<password>'
 | 09 Always fails | what an error looks like in the run log and process log | fails: unknown variable `${missing}` |
 | 10 HTTP: fetch JSON | `http_request` GET with `status` and `json:` outputs | `http_status=200`, `repo=golang/go`, the star count in `stars` (needs internet access) |
 | 11 HTTP: ask local Ollama | `http_request` POST with a JSON body and a header | the answer in `answer` (needs Ollama with `qwen2.5-coder:7b`) |
-| 12 Set data: calculator | `set_data` with text and `calc` rows, each row seeing the ones before | `total=59.97`, `vat=16.1919`, `gross=76.1619`, `summary=3 items: 76.1619 incl. VAT` |
+| 12 Set data: calculator | `set_data` with `calc` and text rows, each row seeing the ones before; `price=19.99` and `qty=3` are on the Data tab | `total=59.97`, `vat=16.1919`, `gross=76.1619`, `summary=3 items: 76.1619 incl. VAT` |
 | 13 Transform: parse text | a chain of `transform` steps: trim, regex, split, replace, upper, length, json | `id=4711`, `name=Alice`, `name_upper=ALICE`, `line_length=46`, `role=dev` |
 | 14 Wait: 5 second pause | `wait` between two `set_data` steps | `started=yes`, `waited=5`, `finished=yes` after 5 s |
 | 15 Switch: ticket router | `switch` with two conditions and a default branch | `priority=medium` gives `queue=normal` (`high` → `urgent`, anything else → `backlog`) |
@@ -281,7 +281,9 @@ What an element reads from and writes to the process data is its parameter mappi
 
 ### Parameters
 
-Each element has inputs and outputs, mapped per element in the editor's Inputs and Outputs cards.
+Each element has inputs and outputs, mapped per element in the editor's Inputs and Outputs cards. Set data has one
+Values to set card instead, where the sources `text`, `data` and `calc` are called value, copy of data key and
+calculation.
 
 | Element | Inputs | Outputs |
 |---|---|---|

@@ -24,6 +24,7 @@ import { ProcessData } from './process-data';
 import { ProcessLog } from './process-log';
 import { convertLegacy, createIo, Io, Moddle, ModdleElement, readIo } from './runner-io';
 import { RunnerConfig, runnerModule } from './runner-module';
+import { runnerRendererModule } from './runner-renderer';
 import {
   hasParams,
   NEW_DIAGRAM,
@@ -454,7 +455,7 @@ export class Editor implements AfterViewInit, OnDestroy {
     const runner: RunnerConfig = { allowScript: this.api.isAdmin() };
     this.modeler = new Modeler({
       container: this.canvas().nativeElement,
-      additionalModules: [gridLinesModule, runnerModule],
+      additionalModules: [gridLinesModule, runnerModule, runnerRendererModule],
       moddleExtensions: { runner: runnerModdle },
       runner,
     });

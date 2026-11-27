@@ -207,13 +207,11 @@ create("11 HTTP: ask local Ollama",
 
 create("12 Set data: calculator",
        [("s", "start", "Start", {}, 0, 0),
-        ("inp", "set", "Price and quantity", {}, 1, 0,
-         ([("price", "text", "19.99"), ("qty", "text", "3")], [])),
-        ("calc", "set", "Total, VAT, gross", {}, 2, 0,
+        ("calc", "set", "Total, VAT, gross", {}, 1, 0,
          ([("total", "calc", "${price} * ${qty}"), ("vat", "calc", "${total} * 0.27"),
            ("gross", "calc", "${total} + ${vat}"), ("summary", "text", "3 items: ${gross} incl. VAT")], [])),
-        ("e", "stop", "Done", {}, 3, 0)],
-       [("s", "inp"), ("inp", "calc"), ("calc", "e")], data={})
+        ("e", "stop", "Done", {}, 2, 0)],
+       [("s", "calc"), ("calc", "e")], data={"price": "19.99", "qty": "3"})
 
 def tr(nid, name, attrs, col, row, value, result):
     """A transform node reading data key value and saving its result to data key result."""
