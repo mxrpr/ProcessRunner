@@ -113,6 +113,11 @@ func TestAPIProcessSettingsValidation(t *testing.T) {
 		`r:smtpSecret="mail"`:               201,
 		`r:imapSecret="nope"`:               400,
 		`r:aiSecret="nope"`:                 400,
+		`r:logEnabled="false"`:              201,
+		`r:logEnabled="no"`:                 400,
+		`r:logLevel="debug"`:                201,
+		`r:logLevel="trace"`:                400,
+		`r:logLevel="INFO"`:                 400,
 	} {
 		code, body := e.do(ed, "POST", "/api/processes", processBody(t, "p", withSettings(plainXML, attrs)))
 		expect(t, attrs, code, want, body)

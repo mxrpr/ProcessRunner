@@ -142,10 +142,15 @@ func TestReceiveMailTimeout(t *testing.T) {
 	s := newStore(t, nil)
 	putSecret(t, s, "imap", "imap-pw-789", "127.0.0.1:"+port)
 	appendMail(t, user, "bob@x.y", "Other", "\r\nnot matching")
-	run, data := mustRun(t, s, receiveXML(port, `<bpmn:receiveTask id="r" r:subject="Invoice" r:outputVar="m" r:pollSec="2" r:timeoutSec="10"/>`))
+	xml := receiveXML(port, `<bpmn:receiveTask id="r" r:subject="Invoice" r:outputVar="m" r:pollSec="2" r:timeoutSec="10"/>`)
+	run, data := mustRun(t, s, strings.Replace(xml, `r:imapTLS="none"`, `r:imapTLS="none" r:logLevel="debug"`, 1))
 	if run.Status != "failed" || !strings.Contains(run.Error, "no matching unseen mail within 10s") || data["m_subject"] != "" {
 		t.Errorf("run = %s data=%v", runJSON(t, run), data)
 	}
+	wantLines(t, "process log", readLog(t, s, "p1"), []string{
+		`level=DEBUG msg="receive_mail poll" run=` + run.ID + ` node=r type=receive_mail poll=1 found=false`,
+		`level=WARN msg="receive_mail gave up: no matching unseen mail" run=` + run.ID + ` node=r type=receive_mail timeoutSec=10`,
+	}, []string{"imap-pw-789"})
 	if n := unseen(t, user); n != 1 {
 		t.Errorf("unseen = %d, want 1: a non-matching mail must stay unseen", n)
 	}

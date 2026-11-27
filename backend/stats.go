@@ -3,7 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
@@ -34,7 +34,7 @@ func sampleCPU(every time.Duration) {
 			idle, total, err = parseCPU(string(b))
 		}
 		if err != nil {
-			log.Printf("cpu stats disabled: %v", err)
+			slog.Warn("cpu stats disabled", "err", err)
 			return
 		}
 		if lastTotal != 0 && total > lastTotal {
@@ -223,7 +223,7 @@ func (h *api) stats(w http.ResponseWriter, r *http.Request) {
 	host, herr := readHost(h.s.dir)
 	server, serr := readServer()
 	if err := errors.Join(herr, serr); err != nil {
-		hostStatsOnce.Do(func() { log.Printf("stats incomplete (fields left at 0): %v", err) })
+		hostStatsOnce.Do(func() { slog.Warn("stats incomplete (fields left at 0)", "err", err) })
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host":      host,

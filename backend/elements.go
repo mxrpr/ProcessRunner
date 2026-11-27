@@ -7,13 +7,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"mime"
 	"net"
 	"net/mail"
 	"net/smtp"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -52,23 +53,25 @@ func envName(k string) string {
 	return "RUNNER_" + string(b)
 }
 
-// scriptEnv is the server env (minus the SMTP password) plus every data value as RUNNER_<KEY>.
-// Data goes in through env vars, never into the script text, so values cannot inject shell code.
-// Keys that map to the same name (a-b, a_b): the one sorting last wins.
-func scriptEnv(vars map[string]string) []string {
+// scriptEnv is the server env (minus the SMTP password) plus every data value and every mapped
+// input as RUNNER_<NAME>; an input wins over a data value with the same name. Values go in through
+// env vars, never into the script text, so they cannot inject shell code. Keys that map to the same
+// name (a-b, a_b): the one sorting last wins.
+func scriptEnv(vars, inputs map[string]string) []string {
 	var env []string
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "SMTP_PASS=") && !strings.HasPrefix(e, "RUNNER_") {
 			env = append(env, e)
 		}
 	}
-	keys := make([]string, 0, len(vars))
-	for k := range vars {
-		keys = append(keys, k)
+	byName := map[string]string{}
+	for _, m := range []map[string]string{vars, inputs} {
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			byName[envName(k)] = m[k]
+		}
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		env = append(env, envName(k)+"="+vars[k])
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		env = append(env, name+"="+byName[name])
 	}
 	return env
 }
@@ -92,7 +95,7 @@ type scriptResult struct {
 
 // runScript runs the script with a timeout. A non-zero exit code is a result, not an error;
 // only failing to start or timing out is an error.
-func runScript(ctx context.Context, n *Node, vars map[string]string) (scriptResult, error) {
+func runScript(ctx context.Context, n *Node, script string, env []string) (scriptResult, error) {
 	timeout := defaultTimeoutSec
 	if v := n.Attrs["timeoutSec"]; v != "" {
 		timeout, _ = strconv.Atoi(v) // validated by parseBPMN
@@ -101,11 +104,11 @@ func runScript(ctx context.Context, n *Node, vars map[string]string) (scriptResu
 	defer cancel()
 	var cmd *exec.Cmd
 	if n.Attrs["shell"] == "pwsh" {
-		cmd = exec.CommandContext(ctx, "pwsh", "-NoProfile", "-NonInteractive", "-Command", n.Attrs["script"])
+		cmd = exec.CommandContext(ctx, "pwsh", "-NoProfile", "-NonInteractive", "-Command", script)
 	} else {
-		cmd = exec.CommandContext(ctx, "bash", "-c", n.Attrs["script"])
+		cmd = exec.CommandContext(ctx, "bash", "-c", script)
 	}
-	cmd.Env = scriptEnv(vars)
+	cmd.Env = env
 	// Own process group, killed as a whole: background children must not outlive the timeout.
 	// Unix only; the plan skips a Windows-specific path.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

@@ -1,15 +1,18 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
-	"log"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -21,6 +24,8 @@ const (
 	maxNameLen       = 200
 	maxSecretLen     = 8 << 10
 	maxSecretHostLen = 500
+	defaultLogLines  = 500
+	maxLogLines      = 5000
 )
 
 var usernameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
@@ -32,14 +37,35 @@ func env(k, def string) string {
 	return def
 }
 
+// parseLogLevel reads LOG_LEVEL.
+func parseLogLevel(s string) (slog.Level, error) {
+	l, ok := logLevels[s]
+	if !ok {
+		return 0, fmt.Errorf("LOG_LEVEL must be debug, info, warn or error, not %q", s)
+	}
+	return l, nil
+}
+
+func fatal(msg string, err error) {
+	slog.Error(msg, "err", err)
+	os.Exit(1)
+}
+
 func main() {
-	store, err := NewStore(env("DATA_DIR", "./data"))
+	level, err := parseLogLevel(env("LOG_LEVEL", "info"))
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+	dataDir := env("DATA_DIR", "./data")
+	store, err := NewStore(dataDir)
+	if err != nil {
+		fatal("open data dir", err)
 	}
 	auth, err := NewAuth(store)
 	if err != nil {
-		log.Fatal(err)
+		fatal("load users", err)
 	}
 	go sampleCPU(cpuSampleEvery)
 	addr := env("ADDR", "127.0.0.1:8080")
@@ -50,8 +76,42 @@ func main() {
 		ReadTimeout:       30 * time.Second,
 		// No WriteTimeout: a run finishes inside its request and may take minutes.
 	}
-	log.Printf("listening on http://%s", addr)
-	log.Fatal(srv.ListenAndServe())
+	slog.Info("listening", "addr", "http://"+addr, "dataDir", dataDir, "level", level)
+	fatal("server stopped", srv.ListenAndServe())
+}
+
+// statusWriter records the status and, set by Auth.require, the user of a request for the request log.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+	user   string
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// logRequests logs every API request at info (403 at warn), and static files at debug only.
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t0 := time.Now()
+		sw := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+		status := cmp.Or(sw.status, http.StatusOK) // no WriteHeader call means 200
+		level := slog.LevelInfo
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			level = slog.LevelDebug
+		} else if status == http.StatusForbidden {
+			level = slog.LevelWarn
+		}
+		slog.Log(r.Context(), level, "request", "method", r.Method, "path", r.URL.Path, "status", status,
+			"duration", time.Since(t0), "user", sw.user)
+	})
 }
 
 func routes(s *Store, a *Auth, staticDir string) http.Handler {
@@ -68,6 +128,7 @@ func routes(s *Store, a *Auth, staticDir string) http.Handler {
 	mux.HandleFunc("POST /api/processes/{id}/run", a.require("editor", h.runProcess))
 	mux.HandleFunc("GET /api/processes/{id}/data", a.require("viewer", h.getData))
 	mux.HandleFunc("PUT /api/processes/{id}/data", a.require("editor", h.putData))
+	mux.HandleFunc("GET /api/processes/{id}/log", a.require("viewer", h.getLog))
 	mux.HandleFunc("GET /api/runs", a.require("viewer", h.listRuns))
 	mux.HandleFunc("GET /api/runs/active", a.require("viewer", h.activeRuns))
 	mux.HandleFunc("GET /api/runs/{id}", a.require("viewer", h.getRun))
@@ -80,7 +141,7 @@ func routes(s *Store, a *Auth, staticDir string) http.Handler {
 	mux.HandleFunc("DELETE /api/secrets/{name}", a.require("admin", h.deleteSecret))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { httpError(w, http.StatusNotFound, "no such API route") })
 	mux.Handle("/", spa(staticDir))
-	return mux
+	return logRequests(mux)
 }
 
 // spa serves the built frontend and answers unknown paths with index.html (client-side routes).
@@ -110,7 +171,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("write response: %v", err)
+		slog.Error("write response", "err", err)
 	}
 }
 
@@ -120,7 +181,7 @@ func httpError(w http.ResponseWriter, status int, msg string) {
 
 // internalError logs the detail and returns a generic message, so paths and internals do not leak.
 func internalError(w http.ResponseWriter, err error) {
-	log.Printf("internal error: %v", err)
+	slog.Error("internal error", "err", err)
 	httpError(w, http.StatusInternalServerError, "internal server error")
 }
 
@@ -153,9 +214,12 @@ func (h *api) login(w http.ResponseWriter, r *http.Request) {
 	}
 	token, u, ok := h.a.Login(in.Username, in.Password)
 	if !ok {
+		// The name is untrusted: capped (valid ones have at most 64 bytes); TextHandler quotes it.
+		slog.Warn("login failed", "user", in.Username[:min(len(in.Username), 64)], "remote", r.RemoteAddr)
 		httpError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
+	slog.Info("login", "user", u.Username, "remote", r.RemoteAddr)
 	// Not Secure: the server serves plain HTTP on localhost by default.
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
@@ -414,6 +478,25 @@ func (h *api) putData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, m)
+}
+
+// getLog returns the last ?lines= (default 500, at most 5000) lines of the current process log.
+func (h *api) getLog(w http.ResponseWriter, r *http.Request) {
+	n := defaultLogLines
+	if v := r.URL.Query().Get("lines"); v != "" {
+		var err error
+		if n, err = strconv.Atoi(v); err != nil || n < 1 {
+			httpError(w, http.StatusBadRequest, "lines must be a whole number of at least 1")
+			return
+		}
+		n = min(n, maxLogLines)
+	}
+	lines, err := h.s.LogTail(r.PathValue("id"), n)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]string{"lines": lines})
 }
 
 func (h *api) listUsers(w http.ResponseWriter, r *http.Request) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"sort"
 	"strconv"
@@ -91,13 +92,14 @@ const maxCallDepth = 10
 
 // runner is the state one run shares with every process it reaches through call_process:
 // context, step budget (len(run.Steps)), the caller's admin flag, the secret values used so far,
-// and the data of each process the run has touched. pid and vars are the process being walked.
+// and the data of each process the run has touched. pid, vars and log are the process being walked.
 type runner struct {
 	ctx   context.Context
 	s     *Store
 	run   *Run
 	pid   string
 	vars  map[string]string
+	log   *slog.Logger                 // the process log of pid (its own settings), every line tagged with the run id
 	data  map[string]map[string]string // process id -> its data; one map per process, also when it calls itself
 	admin bool
 	used  []string // secret values sent somewhere in this run; scrub removes them from the log and data
@@ -107,21 +109,34 @@ type runner struct {
 // an error, or maxSteps (nested call_process steps included). Each process reads and writes its own
 // data; writes go to the store right after each step. admin is the role of startedBy, who started the
 // run; without it run_bash_ps steps fail, also inside called processes. The run is listed in
-// s.active while it executes.
+// s.active while it executes. Start and finish go to the system log and to the process log.
 func execute(ctx context.Context, s *Store, g *Graph, p Process, startedBy string, admin bool) *Run {
 	run := &Run{ID: NewRunID(), ProcessID: p.ID, Status: "ok", StartedAt: time.Now().UTC(), StartedBy: startedBy, Steps: []Step{}}
 	s.active.add(ActiveRun{ID: run.ID, ProcessID: p.ID, ProcessName: p.Name, StartedBy: startedBy, StartedAt: run.StartedAt})
 	defer s.active.remove(run.ID)
-	r := &runner{ctx: ctx, s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin}
+	r := &runner{ctx: ctx, s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin,
+		log: processLogger(s, p.ID, run.ID, g.Settings)}
+	slog.Info("run started", "run", run.ID, "process", p.ID, "startedBy", startedBy)
+	r.log.Info("run started", "startedBy", startedBy)
 	vars, err := r.load(p.ID)
 	if err == nil {
 		r.vars = vars
 		err = r.walk(g, "", 0)
 	}
+	level := slog.LevelInfo
 	if err != nil {
-		run.Status, run.Error = "failed", err.Error()
+		run.Status, run.Error = "failed", r.clean(err.Error())
+		level = slog.LevelError
 	}
+	d := time.Since(run.StartedAt)
+	slog.Info("run finished", "run", run.ID, "process", p.ID, "startedBy", startedBy, "status", run.Status, "duration", d)
+	r.log.Log(context.Background(), level, "run finished", "status", run.Status, "duration", d, "steps", len(run.Steps), "error", run.Error)
 	return run
+}
+
+// stepLog returns the process log for one step: node (with the call prefix, as in the run log) and type.
+func (r *runner) stepLog(step *Step) *slog.Logger {
+	return r.log.With("node", step.NodeID, "type", step.Type)
 }
 
 // walk runs g to its stop node. prefix ("call1/" for nested runs) goes in front of every logged nodeId.
@@ -138,6 +153,8 @@ func (r *runner) walk(g *Graph, prefix string, depth int) error {
 		i := len(r.run.Steps)
 		r.run.Steps = append(r.run.Steps, Step{NodeID: prefix + cur.ID, NodeName: cur.Name, Type: cur.Type, Inputs: map[string]string{}, Outputs: map[string]string{}})
 		r.s.active.step(r.run.ID, prefix+cur.ID, cur.Name, len(r.run.Steps))
+		log := r.stepLog(&r.run.Steps[i])
+		log.Debug("step started")
 		var next string
 		var err error
 		switch {
@@ -154,11 +171,15 @@ func (r *runner) walk(g *Graph, prefix string, depth int) error {
 				err = r.save(r.pid, writes)
 			}
 		}
-		r.run.Steps[i].DurationMs = time.Since(t0).Milliseconds()
+		st := &r.run.Steps[i] // nested calls append steps, so take the pointer only now
+		st.DurationMs = time.Since(t0).Milliseconds()
+		// Inputs and outputs are scrubbed above; they are only known once the step has run.
 		if err != nil {
-			r.run.Steps[i].Error = err.Error()
+			st.Error = r.clean(err.Error())
+			log.Error("step failed", "error", st.Error, "inputs", st.Inputs, "outputs", st.Outputs, "durationMs", st.DurationMs)
 			return fmt.Errorf("%s %q: %w", cur.Type, label(cur), err)
 		}
+		log.Debug("step finished", "inputs", st.Inputs, "outputs", st.Outputs, "durationMs", st.DurationMs)
 		if next == "" {
 			return nil // stop node
 		}
@@ -191,24 +212,10 @@ func (r *runner) save(id string, kv map[string]string) error {
 	return nil
 }
 
-// mapped resolves a validated runner:inputs or runner:outputs list against from, the data of the
-// process named owner: each item dst=src (or a bare key) yields dst = from[src].
-func mapped(kind, list string, from map[string]string, owner string) (map[string]string, error) {
-	pairs, _ := parseMapping(list) // validated by parseBPMN
-	out := map[string]string{}
-	for _, p := range pairs {
-		v, ok := from[p[1]]
-		if !ok {
-			return nil, fmt.Errorf("%s %s: the %s has no data value %s", kind, p[0], owner, p[1])
-		}
-		out[p[0]] = v
-	}
-	return out, nil
-}
-
 // call loads the current version of the process n calls and runs it inline on that process's own data.
-// runner:inputs are copied into the callee's data before, runner:outputs back into the caller's data
-// after it finished OK. The call step (index i) is logged before the nested steps, so it is filled in
+// Its inputs are copied into the callee's data (input name = callee key) before, its mapped outputs
+// (output name = callee key) back into the caller's data after it finished OK; nothing of a list is
+// copied when one of its values is missing. The call step (index i) is logged before the nested steps, so it is filled in
 // through its index.
 func (r *runner) call(n *Node, prefix string, depth, i int) error {
 	id := n.Attrs["process"]
@@ -230,7 +237,7 @@ func (r *runner) call(n *Node, prefix string, depth, i int) error {
 	if err != nil {
 		return err
 	}
-	in, err := mapped("input", n.Attrs["inputs"], r.vars, "calling process")
+	in, err := resolveInputs(n, r.vars, "calling process")
 	if err != nil {
 		return err
 	}
@@ -239,16 +246,27 @@ func (r *runner) call(n *Node, prefix string, depth, i int) error {
 	if err := r.save(id, in); err != nil {
 		return err
 	}
-	callerPID, callerVars := r.pid, r.vars
-	r.pid, r.vars = id, calleeVars
+	log := r.stepLog(&r.run.Steps[i])
+	log.Info("call_process entered", "process", id)
+	callerPID, callerVars, callerLog := r.pid, r.vars, r.log
+	r.pid, r.vars, r.log = id, calleeVars, processLogger(r.s, id, r.run.ID, g.Settings)
 	err = r.walk(g, prefix, depth)
-	r.pid, r.vars = callerPID, callerVars
+	r.pid, r.vars, r.log = callerPID, callerVars, callerLog
 	if err != nil {
+		log.Info("call_process left", "process", id, "status", "failed")
 		return err
 	}
-	out, err := mapped("output", n.Attrs["outputs"], calleeVars, "called process")
-	if err != nil {
-		return err
+	log.Info("call_process left", "process", id, "status", "ok")
+	out := map[string]string{}
+	for _, o := range n.Outputs {
+		if o.Key == "" {
+			continue
+		}
+		v, ok := calleeVars[o.Name]
+		if !ok {
+			return fmt.Errorf("output %s: the called process has no data value %s", o.Key, o.Name)
+		}
+		out[o.Key] = v
 	}
 	maps.Copy(r.run.Steps[i].Outputs, out)
 	r.scrub(&r.run.Steps[i], out, nil)
@@ -273,6 +291,14 @@ func (r *runner) secret(name, host string) (string, error) {
 	return sec.Value, nil
 }
 
+// clean replaces every secret value used so far in the run in s, for text that goes into a log.
+func (r *runner) clean(s string) string {
+	for _, sv := range r.used {
+		s = strings.ReplaceAll(s, sv, "[secret]")
+	}
+	return s
+}
+
 // scrub replaces every secret value used so far in the run in the step log, the data writes and
 // the error, so a server that echoes a key back cannot get it into the run log or the data.
 func (r *runner) scrub(step *Step, writes map[string]string, err error) error {
@@ -294,70 +320,83 @@ func (r *runner) scrub(step *Step, writes map[string]string, err error) error {
 }
 
 // execNode runs one node of g, fills the step log and returns the next node id ("" at a stop)
-// and the data values to write.
+// and the data values to write: the mapped outputs only.
 func (r *runner) execNode(g *Graph, n *Node, step *Step) (string, map[string]string, error) {
-	ctx, vars := r.ctx, r.vars
-	switch n.Type {
-	case "stop":
+	if n.Type == "stop" {
 		return "", nil, nil
+	}
+	in, err := resolveInputs(n, r.vars, "process")
+	if err != nil {
+		return "", nil, err
+	}
+	maps.Copy(step.Inputs, in)
+	var results, kv map[string]string
+	switch n.Type {
 	case "if", "else":
-		c := n.Attrs["condition"]
+		c := in["condition"]
 		if n.Type == "else" && c == "" {
 			return n.Out[0], nil, nil
 		}
-		step.Inputs["condition"] = c
-		ok, err := evalCond(c, vars)
+		ok, err := evalCond(c, r.vars)
 		if err != nil {
 			return "", nil, err
 		}
-		step.Outputs["result"] = strconv.FormatBool(ok)
+		step.Outputs["result"] = strconv.FormatBool(ok) // log only
 		if ok {
 			return n.Out[0], nil, nil
 		}
 		return n.Out[1], nil, nil
 	case "send_mail":
-		for _, f := range []string{"to", "subject", "body"} {
-			v, err := expand(n.Attrs[f], vars)
-			if err != nil {
-				return "", nil, fmt.Errorf("%s: %w", f, err)
-			}
-			step.Inputs[f] = v
-		}
 		cfg, err := r.smtpConfig(g.Settings)
 		if err != nil {
 			return "", nil, err
 		}
-		if err := sendMail(ctx, cfg, step.Inputs["to"], step.Inputs["subject"], step.Inputs["body"]); err != nil {
+		if err := sendMail(r.ctx, cfg, in["to"], in["subject"], in["body"]); err != nil {
 			return "", nil, err
 		}
-		step.Outputs["mail_status"] = "sent"
-		return n.Out[0], map[string]string{"mail_status": "sent"}, nil
+		results = map[string]string{"status": "sent"}
 	case "run_bash_ps":
-		step.Inputs["shell"] = n.Attrs["shell"]
-		step.Inputs["script"] = n.Attrs["script"]
-		res, err := runScript(ctx, n, vars)
-		if res.stderr != "" {
-			step.Outputs["stderr"] = res.stderr // log only, not written to data
-		}
-		if err != nil {
-			return "", nil, err
-		}
-		writes := parseKV(res.stdout)
-		if v := n.Attrs["outputVar"]; v != "" {
-			writes[v] = strings.TrimRight(res.stdout, "\r\n")
-			writes[v+"_exit"] = strconv.Itoa(res.exit)
-		}
-		for k, v := range writes {
-			step.Outputs[k] = v
-		}
-		return n.Out[0], writes, nil
+		results, kv, err = r.scriptStep(n, step, in)
 	case "receive_mail":
-		writes, err := r.receiveMailStep(g, n, step)
-		return n.Out[0], writes, err
+		results, err = r.receiveMailStep(g, n, step, in)
 	case "ai_prompt":
-		writes, err := r.aiStep(g, n, step)
-		return n.Out[0], writes, err
+		results, kv, err = r.aiStep(g, n, step, in)
 	default: // start
 		return n.Out[0], nil, nil
 	}
+	if err != nil {
+		return "", nil, err
+	}
+	writes := mapOutputs(n, results, kv)
+	maps.Copy(step.Outputs, writes)
+	return n.Out[0], writes, nil
+}
+
+// scriptStep runs a run_bash_ps step. Its extra inputs go into the env as RUNNER_<NAME>, over a data
+// value with the same env name.
+func (r *runner) scriptStep(n *Node, step *Step, in map[string]string) (map[string]string, map[string]string, error) {
+	if _, ok := step.Inputs["shell"]; !ok {
+		step.Inputs["shell"] = n.Attrs["shell"]
+	}
+	extra := map[string]string{}
+	for k, v := range in {
+		if k != "script" {
+			extra[k] = r.clean(v) // secret values never go into script env vars
+		}
+	}
+	res, err := runScript(r.ctx, n, in["script"], scriptEnv(r.vars, extra))
+	if res.stderr != "" {
+		step.Outputs["stderr"] = res.stderr // always in the step log; written to data only when mapped
+		stderr := r.clean(res.stderr)       // before the cut, so a cut cannot leave half a secret
+		r.stepLog(step).Warn("script wrote to stderr", "stderr", stderr[:min(len(stderr), maxLogStderr)])
+	}
+	if err == nil && res.exit != 0 {
+		r.stepLog(step).Warn("script exit code is not 0", "exit", res.exit)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	results := map[string]string{"stdout": strings.TrimRight(res.stdout, "\r\n"), "stderr": res.stderr,
+		"exitCode": strconv.Itoa(res.exit)}
+	return results, parseKV(res.stdout), nil
 }

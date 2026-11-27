@@ -158,6 +158,13 @@ export class Api {
   saveProcessData(processId: string, data: Data) {
     return this.http.put(`/api/processes/${encodeURIComponent(processId)}/data`, data);
   }
+  /** The last lines of the process log (slog text lines), oldest first. */
+  processLog(processId: string, lines = 500) {
+    return this.http.get<{ lines: string[] }>(
+      `/api/processes/${encodeURIComponent(processId)}/log`,
+      { params: { lines } },
+    );
+  }
 
   users() {
     return this.http.get<User[]>('/api/users');

@@ -10,14 +10,40 @@ export type RunnerType =
   | 'receive_mail'
   | 'ai_prompt';
 
+/** One input parameter of an element type. */
+export interface InputDef {
+  name: string;
+  label: string;
+  /** Text only and passed on as written, no data key source: the script and the condition. */
+  raw?: boolean;
+  /** Rows of a textarea; unset is a one-line input. */
+  rows?: number;
+}
+
 export interface RunnerTypeDef {
   type: RunnerType;
   bpmnType: string;
   kind?: 'if' | 'else' | 'ai';
   icon: string;
   title: string;
+  /** Settings that are not data, edited as runner:* attributes. */
   fields: string[];
+  // Parameters, mapped in runner:io (README "Parameters"; the backend has the same list in io.go).
+  inputs: InputDef[];
+  outputs: string[];
+  /** User-named inputs: env vars of a script, callee data keys of a call. */
+  extraInputs?: boolean;
+  /** User-named outputs: callee data keys of a call. */
+  extraOutputs?: boolean;
+  /** kv:<name> and kv:* outputs from the key=value lines of the output text. */
+  kv?: boolean;
 }
+
+const CONDITION: InputDef = {
+  name: 'condition',
+  label: 'Condition (e.g. ${count} > 3)',
+  raw: true,
+};
 
 export const RUNNER_TYPES: RunnerTypeDef[] = [
   {
@@ -26,6 +52,8 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     icon: 'bpmn-icon-start-event-none',
     title: 'Start',
     fields: [],
+    inputs: [],
+    outputs: [],
   },
   {
     type: 'stop',
@@ -33,6 +61,8 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     icon: 'bpmn-icon-end-event-none',
     title: 'Stop',
     fields: [],
+    inputs: [],
+    outputs: [],
   },
   {
     type: 'if',
@@ -40,7 +70,9 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     kind: 'if',
     icon: 'bpmn-icon-gateway-xor',
     title: 'If',
-    fields: ['condition'],
+    fields: [],
+    inputs: [CONDITION],
+    outputs: [],
   },
   {
     type: 'else',
@@ -48,35 +80,56 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     kind: 'else',
     icon: 'bpmn-icon-gateway-none',
     title: 'Else (optional condition = else-if)',
-    fields: ['condition'],
+    fields: [],
+    inputs: [{ ...CONDITION, label: 'Condition (optional: else-if)' }],
+    outputs: [],
   },
   {
     type: 'send_mail',
     bpmnType: 'bpmn:SendTask',
     icon: 'bpmn-icon-send-task',
     title: 'Send mail',
-    fields: ['to', 'subject', 'body'],
+    fields: [],
+    inputs: [
+      { name: 'to', label: 'To' },
+      { name: 'subject', label: 'Subject' },
+      { name: 'body', label: 'Body', rows: 5 },
+    ],
+    outputs: ['status'],
   },
   {
     type: 'run_bash_ps',
     bpmnType: 'bpmn:ScriptTask',
     icon: 'bpmn-icon-script-task',
     title: 'Run bash / pwsh',
-    fields: ['shell', 'script', 'outputVar', 'timeoutSec'],
+    fields: ['shell', 'timeoutSec'],
+    inputs: [{ name: 'script', label: 'Script', raw: true, rows: 8 }],
+    outputs: ['stdout', 'stderr', 'exitCode'],
+    extraInputs: true,
+    kv: true,
   },
   {
     type: 'call_process',
     bpmnType: 'bpmn:CallActivity',
     icon: 'bpmn-icon-call-activity',
     title: 'Call process',
-    fields: ['process', 'inputs', 'outputs'],
+    fields: ['process'],
+    inputs: [],
+    outputs: [],
+    extraInputs: true,
+    extraOutputs: true,
   },
   {
     type: 'receive_mail',
     bpmnType: 'bpmn:ReceiveTask',
     icon: 'bpmn-icon-receive-task',
     title: 'Receive mail',
-    fields: ['from', 'subject', 'outputVar', 'timeoutSec', 'pollSec'],
+    fields: ['timeoutSec', 'pollSec'],
+    inputs: [
+      { name: 'from', label: 'From contains (optional)' },
+      { name: 'subject', label: 'Subject contains (optional)' },
+    ],
+    outputs: ['from', 'subject', 'body', 'date'],
   },
   {
     type: 'ai_prompt',
@@ -84,9 +137,20 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     kind: 'ai',
     icon: 'bpmn-icon-service-task',
     title: 'AI prompt',
-    fields: ['system', 'prompt', 'outputVar', 'timeoutSec'],
+    fields: ['timeoutSec'],
+    inputs: [
+      { name: 'system', label: 'System prompt (optional)', rows: 3 },
+      { name: 'prompt', label: 'Prompt', rows: 8 },
+    ],
+    outputs: ['reply'],
+    kv: true,
   },
 ];
+
+/** Whether elements of this type have parameters, mapped in runner:io. */
+export function hasParams(def: RunnerTypeDef): boolean {
+  return def.inputs.length + def.outputs.length > 0 || !!def.extraInputs;
+}
 
 /** BPMN types whose runner:kind picks our type. */
 const KINDED = new Set(RUNNER_TYPES.filter((t) => t.kind).map((t) => t.bpmnType));

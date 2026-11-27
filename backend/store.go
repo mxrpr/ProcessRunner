@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -41,7 +41,10 @@ type Store struct {
 	mu     sync.Mutex // process create/update/delete; taken before dataMu
 	dataMu sync.Mutex // pdata/*.json read-modify-write, shared by all runs
 	secMu  sync.Mutex // secrets.json read-modify-write
+	logMu  sync.Mutex // logs/*.log append and rotation, shared by all runs; taken after dataMu
 	active activeRuns
+
+	logFailing atomic.Bool // a process log write failed and was reported; see logWriter
 
 	runsMu   sync.Mutex // runIndex cache
 	runsGen  atomic.Int64
@@ -58,7 +61,7 @@ type Secret struct {
 }
 
 func NewStore(dir string) (*Store, error) {
-	for _, d := range []string{"processes", "runs", "pdata"} {
+	for _, d := range []string{"processes", "runs", "pdata", "logs"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
 			return nil, err
 		}
@@ -103,7 +106,7 @@ func (s *Store) migrateData() error {
 	if err := os.Rename(old, old+".migrated"); err != nil {
 		return fmt.Errorf("migrate data: %w", err)
 	}
-	log.Printf("migrated data.json (%d keys) into %d processes without data; renamed it to data.json.migrated", len(m), n)
+	slog.Info("migrated data.json into the processes without data; renamed it to data.json.migrated", "keys", len(m), "processes", n)
 	return nil
 }
 
@@ -214,7 +217,7 @@ func (s *Store) UpdateProcess(p Process) error {
 	return writeFileAtomic(path, p)
 }
 
-// DeleteProcess removes the process and its data. dataMu is held so no data write
+// DeleteProcess removes the process, its data and its log files. dataMu is held so no data write
 // recreates the data file in between (data writes check that the process exists).
 func (s *Store) DeleteProcess(id string) error {
 	s.mu.Lock()
@@ -235,7 +238,7 @@ func (s *Store) DeleteProcess(id string) error {
 	if err := os.Remove(filepath.Join(s.dir, "pdata", id+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return nil
+	return s.removeLogs(id)
 }
 
 // NewRunID sorts by time when compared as strings (fixed 19-digit nanoseconds until 2286).
@@ -353,7 +356,7 @@ func loadMap(path string) (map[string]string, error) {
 }
 
 // dataFile returns the data file of process id, or ErrNotFound when the process does not exist.
-// Callers hold dataMu, so a deleted process cannot get its data file back.
+// Callers hold dataMu (logMu for logFile), so a deleted process cannot get its file back.
 func (s *Store) dataFile(id string) (string, error) {
 	path, err := s.file("processes", id)
 	if err != nil {

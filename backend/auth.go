@@ -190,6 +190,9 @@ func (a *Auth) require(minRole string, h http.HandlerFunc) http.HandlerFunc {
 			httpError(w, http.StatusUnauthorized, "not logged in")
 			return
 		}
+		if sw, ok := w.(*statusWriter); ok { // the request log names the user
+			sw.user = u.Username
+		}
 		if roleRank[u.Role] < roleRank[minRole] {
 			httpError(w, http.StatusForbidden, "your role may not do this")
 			return

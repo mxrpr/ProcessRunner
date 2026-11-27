@@ -482,6 +482,18 @@ app-editor {
   min-width: 0;
 }
 /* The canvas takes focus on every click; show a ring only for keyboard focus. */
+/* Editor grid (see editor/grid-lines.ts); non-scaling keeps the lines 1px when zoomed. */
+.runner-grid-minor,
+.runner-grid-major {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 1;
+}
+.runner-grid-minor {
+  stroke: #eef0f3;
+}
+.runner-grid-major {
+  stroke: #d9dde3;
+}
 .canvas svg:focus {
   outline: none;
 }
@@ -499,18 +511,125 @@ app-editor {
   flex-direction: column;
   gap: var(--space-3);
 }
+/* The log tab needs room for its long lines. */
+.panel.wide {
+  width: 560px;
+}
+.panel label.check {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-2);
+}
+.panel label.check input {
+  width: auto;
+}
+.log {
+  flex: 1;
+  min-height: 200px;
+  overflow: auto;
+  padding: var(--space-2);
+  background: var(--grey-50);
+  border: 1px solid var(--grey-200);
+  border-radius: var(--radius-sm);
+}
+.log-DEBUG {
+  color: var(--grey-600);
+}
+.log-WARN {
+  color: var(--running);
+}
+.log-ERROR {
+  color: var(--failed);
+}
 .panel .empty {
   padding: var(--space-4) 0;
 }
 .panel p {
   margin: 0;
 }
-.section-title {
-  margin: var(--space-2) 0 0;
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  color: var(--grey-600);
+/* Process settings: one card per section (SMTP, IMAP, AI, Logging). */
+.settings-card {
+  background: var(--grey-0);
+  border: 1px solid var(--grey-200);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.settings-card[open] {
+  padding-bottom: var(--space-3);
+}
+/* <details> ignores flex gap in Chrome, so space the fields with margins. */
+.settings-card > label {
+  margin: var(--space-3) var(--space-3) 0;
+}
+/* Inputs and Outputs cards of an element (io-panel). */
+.settings-card > .io-param,
+.settings-card > .io-add,
+.settings-card > .io-hint,
+.settings-card > .empty {
+  margin: var(--space-3) var(--space-3) 0;
+}
+.io-param {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.io-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 500;
+  color: var(--grey-800);
+}
+.io-head span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.io-head .io-source {
+  width: auto;
+}
+.io-add input {
+  flex: 1;
+  min-width: 0;
+}
+.settings-card-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--grey-50);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--grey-800);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.settings-card-title::-webkit-details-marker {
+  display: none;
+}
+.settings-card-title::before {
+  content: '';
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-right: 2px solid var(--grey-600);
+  border-bottom: 2px solid var(--grey-600);
+  transform: rotate(-45deg);
+  transition: transform 0.15s;
+}
+.settings-card[open] > .settings-card-title {
+  border-bottom: 1px solid var(--grey-200);
+}
+.settings-card[open] > .settings-card-title::before {
+  transform: rotate(45deg);
+}
+.settings-card-title:hover {
+  background: var(--grey-100);
+}
+.settings-card-title:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .tabs {
   display: flex;

@@ -3,3 +3,4 @@ node_modules/
 dist/
 .angular/
 backend/bpmn-runner
+__pycache__/

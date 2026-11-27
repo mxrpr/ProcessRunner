@@ -38,7 +38,33 @@
         { "name": "aiModel", "isAttr": true, "type": "String" },
         { "name": "aiBaseURL", "isAttr": true, "type": "String" },
         { "name": "aiSecret", "isAttr": true, "type": "String" },
-        { "name": "aiFallback", "isAttr": true, "type": "String" }
+        { "name": "aiFallback", "isAttr": true, "type": "String" },
+        { "name": "logEnabled", "isAttr": true, "type": "String" },
+        { "name": "logLevel", "isAttr": true, "type": "String" }
+      ]
+    },
+    {
+      "name": "Io",
+      "superClass": ["Element"],
+      "meta": { "allowedIn": ["bpmn:FlowNode"] },
+      "properties": [
+        { "name": "in", "type": "In", "isMany": true },
+        { "name": "out", "type": "Out", "isMany": true }
+      ]
+    },
+    {
+      "name": "In",
+      "properties": [
+        { "name": "name", "isAttr": true, "type": "String" },
+        { "name": "source", "isAttr": true, "type": "String" },
+        { "name": "value", "isAttr": true, "type": "String" }
+      ]
+    },
+    {
+      "name": "Out",
+      "properties": [
+        { "name": "name", "isAttr": true, "type": "String" },
+        { "name": "key", "isAttr": true, "type": "String" }
       ]
     }
   ]

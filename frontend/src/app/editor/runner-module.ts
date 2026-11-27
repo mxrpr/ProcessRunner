@@ -1,7 +1,7 @@
 // bpmn-js module: palette and context pad limited to our 9 element types.
 // diagram-js services are untyped (`any`) in bpmn-js's own typings, so they are typed loosely here too.
 import { is } from 'bpmn-js/lib/util/ModelUtil';
-import { RUNNER_TYPES, RunnerTypeDef } from './runner-types';
+import { hasParams, RUNNER_TYPES, RunnerTypeDef } from './runner-types';
 
 /** Modeler config key `runner`: editors may not save bash/pwsh steps, so they do not get the tool. */
 export interface RunnerConfig {
@@ -12,7 +12,8 @@ function allowedTypes(config: RunnerConfig | undefined): RunnerTypeDef[] {
   return RUNNER_TYPES.filter((t) => t.type !== 'run_bash_ps' || config?.allowScript);
 }
 
-/** Creates the shape for one of our types; if/else get runner:kind and a visible label, scripts default to bash. */
+/** Creates the shape for one of our types; if/else get runner:kind and a visible label, scripts default to bash,
+ * elements with parameters an empty runner:io. */
 function createShape(elementFactory: any, bpmnFactory: any, def: RunnerTypeDef) {
   const businessObject = bpmnFactory.create(def.bpmnType);
   if (def.kind) {
@@ -20,6 +21,14 @@ function createShape(elementFactory: any, bpmnFactory: any, def: RunnerTypeDef) 
     businessObject.name = def.kind;
   }
   if (def.type === 'run_bash_ps') businessObject.set('runner:shell', 'bash');
+  // An empty runner:io marks the new form: nothing is saved until the user maps it.
+  if (hasParams(def)) {
+    const io = bpmnFactory.create('runner:Io');
+    const ext = bpmnFactory.create('bpmn:ExtensionElements', { values: [io] });
+    io.$parent = ext;
+    ext.$parent = businessObject;
+    businessObject.extensionElements = ext;
+  }
   return elementFactory.createShape({ type: def.bpmnType, businessObject });
 }
 

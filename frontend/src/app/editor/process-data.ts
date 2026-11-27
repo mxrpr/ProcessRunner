@@ -25,8 +25,8 @@ export function rowsToData(rows: Row[]): Data | string {
   imports: [FormsModule],
   template: `
     <p class="hint">
-      Used as <code>\${{ '{' }}key{{ '}' }}</code> in element fields and conditions. Runs write
-      their outputs here.
+      Element inputs read these values (as a data key, or as
+      <code>\${{ '{' }}key{{ '}' }}</code> in a text). Runs write their mapped outputs here.
     </p>
     @if (loaded()) {
       <table class="table compact">

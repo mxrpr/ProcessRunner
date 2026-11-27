@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"log/slog"
 	"net"
 	"slices"
 	"strconv"
@@ -57,43 +57,37 @@ func (r *runner) imapConfig(ps map[string]string) (imapConfig, error) {
 	return c, err
 }
 
-func (r *runner) receiveMailStep(g *Graph, n *Node, step *Step) (map[string]string, error) {
-	for _, f := range []string{"from", "subject"} {
-		v, err := expand(n.Attrs[f], r.vars)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", f, err)
-		}
-		step.Inputs[f] = v
-	}
+// receiveMailStep waits for a mail matching the from and subject inputs and returns its fields.
+func (r *runner) receiveMailStep(g *Graph, n *Node, step *Step, in map[string]string) (map[string]string, error) {
 	cfg, err := r.imapConfig(g.Settings)
 	if err != nil {
 		return nil, err
 	}
-	m, err := receiveMail(r.ctx, cfg, step.Inputs["from"], step.Inputs["subject"],
+	m, err := receiveMail(r.ctx, r.stepLog(step), cfg, in["from"], in["subject"],
 		intAttr(n.Attrs, "timeoutSec", defaultReceiveTimeoutSec), intAttr(n.Attrs, "pollSec", defaultPollSec))
 	if err != nil {
 		return nil, err
 	}
-	v := n.Attrs["outputVar"]
-	writes := map[string]string{v + "_from": m.from, v + "_subject": m.subject, v + "_body": m.body, v + "_date": m.date}
-	maps.Copy(step.Outputs, writes)
-	return writes, nil
+	return map[string]string{"from": m.from, "subject": m.subject, "body": m.body, "date": m.date}, nil
 }
 
 type mailMsg struct{ from, subject, body, date string }
 
 // receiveMail polls INBOX every pollSec until an unseen mail matches or timeoutSec has passed.
-func receiveMail(ctx context.Context, c imapConfig, from, subject string, timeoutSec, pollSec int) (*mailMsg, error) {
+// Each poll and the timeout go to log, the step's process log.
+func receiveMail(ctx context.Context, log *slog.Logger, c imapConfig, from, subject string, timeoutSec, pollSec int) (*mailMsg, error) {
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*pollUnit)
 	defer cancel()
-	for {
+	for poll := 1; ; poll++ {
 		if tctx.Err() != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			log.Warn("receive_mail gave up: no matching unseen mail", "timeoutSec", timeoutSec, "polls", poll-1)
 			return nil, fmt.Errorf("no matching unseen mail within %ds", timeoutSec)
 		}
 		m, err := fetchUnseen(tctx, c, from, subject)
+		log.Debug("receive_mail poll", "poll", poll, "found", m != nil)
 		if m != nil {
 			return m, nil // already marked \Seen, so it must not be dropped even if the timeout just passed
 		}

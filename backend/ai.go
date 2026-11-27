@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -55,35 +54,26 @@ func (r *runner) aiConfig(ps map[string]string) (aiConfig, error) {
 	return c, nil
 }
 
-func (r *runner) aiStep(g *Graph, n *Node, step *Step) (map[string]string, error) {
-	for _, f := range []string{"system", "prompt"} {
-		v, err := expand(n.Attrs[f], r.vars)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", f, err)
-		}
-		step.Inputs[f] = v
-	}
+// aiStep sends the system and prompt inputs and returns the reply and its key=value lines.
+func (r *runner) aiStep(g *Graph, n *Node, step *Step, in map[string]string) (map[string]string, map[string]string, error) {
 	cfg, err := r.aiConfig(g.Settings)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	step.Inputs["provider"], step.Inputs["model"] = cfg.provider, cfg.model
 	ctx, cancel := context.WithTimeout(r.ctx, time.Duration(intAttr(n.Attrs, "timeoutSec", defaultAITimeoutSec))*time.Second)
 	defer cancel()
 	var reply string
 	if cfg.provider == "openai" {
-		reply, err = askOpenAI(ctx, cfg, step.Inputs["system"], step.Inputs["prompt"])
+		reply, err = askOpenAI(ctx, cfg, in["system"], in["prompt"])
 	} else {
-		reply, err = askClaude(ctx, cfg, step.Inputs["system"], step.Inputs["prompt"])
+		reply, err = askClaude(ctx, cfg, in["system"], in["prompt"])
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	reply = reply[:min(len(reply), maxOutput)]
-	writes := parseKV(reply)
-	writes[n.Attrs["outputVar"]] = reply
-	maps.Copy(step.Outputs, writes)
-	return writes, nil
+	return map[string]string{"reply": reply}, parseKV(reply), nil
 }
 
 // askClaude sends one user message through the Anthropic SDK. With c.fallback, the beta API lets the

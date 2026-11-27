@@ -23,12 +23,40 @@ type Node struct {
 	Type  string // start, stop, if, else, send_mail, run_bash_ps, call_process, receive_mail, ai_prompt
 	Attrs map[string]string
 	Out   []string
+	// Inputs and Outputs are the parameter mapping from runner:io, or converted from the old attributes.
+	Inputs  []ioIn
+	Outputs []ioOut
+}
+
+// ioIn is one input of an element: Source "data" (Value is a data key) or "text" (Value is a literal
+// in which ${key} is expanded, except for the raw input of the element type).
+type ioIn struct {
+	Name   string `xml:"name,attr"`
+	Source string `xml:"source,attr"`
+	Value  string `xml:"value,attr"`
+}
+
+// ioOut saves output Name of an element to data key Key; an empty Key is not saved.
+// "kv:<name>" is one key=value line of the output, "kv:*" (Key "*") all of them under their own names.
+type ioOut struct {
+	Name string `xml:"name,attr"`
+	Key  string `xml:"key,attr"`
+}
+
+// input returns n's input name, or the zero value when it is not mapped.
+func (n *Node) input(name string) ioIn {
+	for _, in := range n.Inputs {
+		if in.Name == name {
+			return in
+		}
+	}
+	return ioIn{}
 }
 
 type Graph struct {
 	Nodes    map[string]*Node
 	Start    string
-	Settings map[string]string // runner attributes of bpmn:process (SMTP, IMAP, AI)
+	Settings map[string]string // runner attributes of bpmn:process (SMTP, IMAP, AI, log)
 }
 
 // secretSettings are the process settings that name a secret.
@@ -72,6 +100,15 @@ type xmlElem struct {
 	SourceRef string     `xml:"sourceRef,attr"`
 	TargetRef string     `xml:"targetRef,attr"`
 	Attrs     []xml.Attr `xml:",any,attr"`
+	// Only runner:io is read from bpmn:extensionElements; anything else in it is ignored.
+	Ext []struct {
+		IO []xmlIO `xml:"http://bpmn-runner/schema/1.0 io"`
+	} `xml:"http://www.omg.org/spec/BPMN/20100524/MODEL extensionElements"`
+}
+
+type xmlIO struct {
+	In  []ioIn  `xml:"http://bpmn-runner/schema/1.0 in"`
+	Out []ioOut `xml:"http://bpmn-runner/schema/1.0 out"`
 }
 
 type xmlDefs struct {
@@ -147,6 +184,13 @@ func parseBPMN(src string) (*Graph, error) {
 			}
 			g.Start = n.ID
 		}
+		var ios []xmlIO
+		for _, x := range e.Ext {
+			ios = append(ios, x.IO...)
+		}
+		if err := setIO(n, ios); err != nil {
+			return nil, fmt.Errorf("%s %q: %w", n.Type, label(n), err)
+		}
 		g.Nodes[n.ID] = n
 	}
 	if g.Start == "" {
@@ -189,6 +233,8 @@ var settingValues = map[string][]string{
 	"imapTLS":    {"tls", "starttls", "none"},
 	"aiProvider": {"claude", "openai"},
 	"aiFallback": {"true", "false"},
+	"logEnabled": {"true", "false"},
+	"logLevel":   {"debug", "info", "warn", "error"},
 }
 
 // checkSettings checks the format of the process settings; whether named secrets exist is checked
@@ -222,7 +268,7 @@ func checkInt(attrs map[string]string, k string, lo, hi int) error {
 	return nil
 }
 
-// checkOutputVar checks that outputVar is set and stays a valid data key with suffix, the longest one written.
+// checkOutputVar checks that the old attribute outputVar is set and stays a valid data key with suffix, the longest one written.
 func checkOutputVar(n *Node, suffix string) error {
 	if v := n.Attrs["outputVar"]; v == "" || !keyRe.MatchString(v+suffix) {
 		return fmt.Errorf("outputVar %q must be 1-%d characters of A-Z a-z 0-9 _ . -", v, 64-len(suffix))
@@ -254,21 +300,14 @@ func checkNode(g *Graph, n *Node) error {
 		if s := n.Attrs["shell"]; s != "" && s != "bash" && s != "pwsh" {
 			return fmt.Errorf("shell must be bash or pwsh, not %q", s)
 		}
-		if strings.TrimSpace(n.Attrs["script"]) == "" {
+		if strings.TrimSpace(n.input("script").Value) == "" {
 			return errors.New("script is empty")
-		}
-		// v+"_exit" is also written, so it must be a valid key too.
-		if v := n.Attrs["outputVar"]; v != "" && !keyRe.MatchString(v+"_exit") {
-			return fmt.Errorf("outputVar %q must be 1-59 characters of A-Z a-z 0-9 _ . -", v)
 		}
 		if err := checkInt(n.Attrs, "timeoutSec", 1, maxTimeoutSec); err != nil {
 			return err
 		}
 		return wantOut(n, 1)
 	case "receive_mail":
-		if err := checkOutputVar(n, "_subject"); err != nil {
-			return err
-		}
 		if err := checkInt(n.Attrs, "timeoutSec", 1, maxTimeoutSec); err != nil {
 			return err
 		}
@@ -277,11 +316,8 @@ func checkNode(g *Graph, n *Node) error {
 		}
 		return wantOut(n, 1)
 	case "ai_prompt":
-		if strings.TrimSpace(n.Attrs["prompt"]) == "" {
+		if strings.TrimSpace(n.input("prompt").Value) == "" {
 			return errors.New("prompt is empty")
-		}
-		if err := checkOutputVar(n, ""); err != nil {
-			return err
 		}
 		if err := checkInt(n.Attrs, "timeoutSec", 1, maxTimeoutSec); err != nil {
 			return err
@@ -292,17 +328,12 @@ func checkNode(g *Graph, n *Node) error {
 		if !idRe.MatchString(n.Attrs["process"]) {
 			return fmt.Errorf("process must be a process id (1-64 characters of a-z 0-9 -), not %q", n.Attrs["process"])
 		}
-		for _, k := range []string{"inputs", "outputs"} {
-			if _, err := parseMapping(n.Attrs[k]); err != nil {
-				return fmt.Errorf("%s: %w", k, err)
-			}
-		}
 		return wantOut(n, 1)
 	case "if", "else":
-		if n.Type == "else" && n.Attrs["condition"] == "" {
+		if n.Type == "else" && n.input("condition").Value == "" {
 			return wantOut(n, 1)
 		}
-		if _, err := parseCond(n.Attrs["condition"]); err != nil {
+		if _, err := parseCond(n.input("condition").Value); err != nil {
 			return err
 		}
 		if err := wantOut(n, 2); err != nil {
@@ -319,7 +350,7 @@ func checkNode(g *Graph, n *Node) error {
 	return nil
 }
 
-// parseMapping parses a call_process runner:inputs or runner:outputs list: comma-separated items
+// parseMapping parses an old call_process runner:inputs or runner:outputs list: comma-separated items
 // "dst=src", or a bare "key" for key=key. Each target may appear once. "" is no mapping.
 func parseMapping(list string) ([][2]string, error) {
 	var pairs [][2]string
