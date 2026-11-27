@@ -188,8 +188,8 @@ func TestAPIProcessData(t *testing.T) {
 	expect(t, "delete a", code, 204, body)
 	code, body = e.do(ed, "GET", "/api/processes/"+a+"/data", "")
 	expect(t, "data of deleted process", code, 404, body)
-	if _, err := os.Stat(filepath.Join(e.s.dir, "pdata", a+".json")); !os.IsNotExist(err) {
-		t.Errorf("data file survived the delete: %v", err)
+	if n := dataRows(t, e.s, a); n != 1 { // kept for an undelete
+		t.Errorf("%d data rows after the soft delete, want 1", n)
 	}
 	for _, old := range []string{"GET", "PUT"} {
 		code, body = e.do(ed, old, "/api/data", `{}`)

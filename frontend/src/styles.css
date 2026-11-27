@@ -723,3 +723,53 @@ app-editor {
   color: var(--accent);
   border-bottom-color: var(--accent);
 }
+/* Editor History tab (editor/editor.ts): a viewed version is read-only. Keyboard shortcuts are unbound there;
+   this hides the palette and context pad and lets clicks on elements fall through to the canvas, which still
+   pans and zooms. */
+.canvas.read-only .djs-palette,
+.canvas.read-only .djs-context-pad {
+  display: none;
+}
+.canvas.read-only .djs-element,
+.canvas.read-only .djs-element * {
+  pointer-events: none;
+}
+.version-banner {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  background: var(--accent-soft);
+  border-radius: var(--radius-sm);
+}
+.version-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.version-list .version {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: var(--space-2);
+  font: inherit;
+  text-align: left;
+  color: inherit;
+  background: none;
+  border: 1px solid var(--grey-200);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.version-list .version:hover:not(:disabled),
+.version-list .version.viewing {
+  background: var(--accent-soft);
+}
+.version-list .version .badge {
+  margin-left: var(--space-1);
+}

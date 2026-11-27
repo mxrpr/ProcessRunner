@@ -17,7 +17,8 @@ import { firstValueFrom } from 'rxjs';
 // with bpmn:ScriptTask#script, bpmn:Assignment#from and bpmn:Expression#body (a timer's timeCycle), which moddle
 // rejects. Undeclared namespaced attributes live in $attrs, where the conversion on load reads them.
 import runnerModdle from '../../assets/runner-moddle.json';
-import { Api, errorText, ProcessSummary, SecretInfo } from '../api';
+import { Api, errorText, ProcessSummary, ProcessVersion, SecretInfo } from '../api';
+import { relativeTime } from '../format';
 import { STYLES } from './element-style';
 import { gridLinesModule } from './grid-lines';
 import { IoPanel } from './io-panel';
@@ -171,13 +172,21 @@ interface FlowSelection extends Target {
         [(ngModel)]="name"
         placeholder="Process name"
         aria-label="Process name"
-        [disabled]="!api.canEdit()"
+        [disabled]="!api.canEdit() || !!viewing()"
       />
       @if (api.canEdit()) {
-        <button class="btn btn-secondary" (click)="save()" [disabled]="busy() || !loaded()">
+        <button
+          class="btn btn-secondary"
+          (click)="save()"
+          [disabled]="busy() || !loaded() || !!viewing()"
+        >
           Save
         </button>
-        <button class="btn btn-primary" (click)="run()" [disabled]="busy() || !loaded()">
+        <button
+          class="btn btn-primary"
+          (click)="run()"
+          [disabled]="busy() || !loaded() || !!viewing()"
+        >
           Save and run
         </button>
       }
@@ -189,9 +198,22 @@ interface FlowSelection extends Target {
         <span class="error" role="alert">{{ error() }}</span>
       }
     </div>
+    @if (viewing(); as v) {
+      <div class="version-banner" role="status">
+        Viewing version {{ v.version }} (read-only)
+        @if (api.canEdit()) {
+          <button class="btn btn-secondary btn-sm" (click)="restore()" [disabled]="busy()">
+            Restore this version
+          </button>
+        }
+        <button class="btn btn-ghost btn-sm" (click)="back()" [disabled]="busy()">
+          Back to current
+        </button>
+      </div>
+    }
     <div class="editor">
       <!-- bpmn-js appends its canvas after the legend, which floats above it in the bottom-left corner. -->
-      <div #canvas class="canvas">
+      <div #canvas class="canvas" [class.read-only]="!!viewing()">
         <details class="legend" open>
           <summary>Legend</summary>
           <ul>
@@ -206,7 +228,13 @@ interface FlowSelection extends Target {
       </div>
       <aside class="panel" [class.wide]="tab() === 'log'">
         <div class="tabs" role="tablist">
-          <button role="tab" [attr.aria-selected]="tab() === 'props'" (click)="showProps()">
+          <!-- Off while a version is viewed: its fields would edit the read-only diagram. -->
+          <button
+            role="tab"
+            [attr.aria-selected]="tab() === 'props'"
+            (click)="showProps()"
+            [disabled]="!!viewing()"
+          >
             Properties
           </button>
           <button role="tab" [attr.aria-selected]="tab() === 'data'" (click)="tab.set('data')">
@@ -215,8 +243,39 @@ interface FlowSelection extends Target {
           <button role="tab" [attr.aria-selected]="tab() === 'log'" (click)="tab.set('log')">
             Log
           </button>
+          @if (id() !== 'new') {
+            <button role="tab" [attr.aria-selected]="tab() === 'history'" (click)="showHistory()">
+              History
+            </button>
+          }
         </div>
-        @if (tab() === 'data' || tab() === 'log') {
+        @if (tab() === 'history') {
+          <ul class="version-list">
+            @for (v of versions(); track v.version) {
+              <li>
+                <button
+                  class="version"
+                  [class.viewing]="viewing()?.version === v.version"
+                  [disabled]="busy() || !loaded()"
+                  (click)="view(v)"
+                >
+                  <span>
+                    <strong>Version {{ v.version }}</strong>
+                    @if ($first) {
+                      <span class="badge">current</span>
+                    }
+                  </span>
+                  <span class="muted">{{ v.savedBy }} · {{ ago(v.savedAt) }}</span>
+                  @if (v.note) {
+                    <span>{{ v.note }}</span>
+                  }
+                </button>
+              </li>
+            } @empty {
+              <li class="empty">No versions loaded.</li>
+            }
+          </ul>
+        } @else if (tab() === 'data' || tab() === 'log') {
           @if (id() === 'new') {
             <p class="empty">Save the process first.</p>
           } @else if (tab() === 'data') {
@@ -428,7 +487,9 @@ interface FlowSelection extends Target {
           }
         } @else if (commentSel()) {
           <h3>Comment</h3>
-          <p class="empty">Double-click the comment to edit its text. The engine ignores comments.</p>
+          <p class="empty">
+            Double-click the comment to edit its text. The engine ignores comments.
+          </p>
         } @else {
           <p class="empty">Select an element to edit its settings.</p>
         }
@@ -451,7 +512,7 @@ export class Editor implements AfterViewInit, OnDestroy {
   protected settings = SETTINGS;
   protected legend = Object.values(STYLES);
   name = signal('');
-  tab = signal<'props' | 'data' | 'log'>('props');
+  tab = signal<'props' | 'data' | 'log' | 'history'>('props');
   selected = signal<Selection | null>(null);
   /** A selected sequence flow that leaves a switch. */
   flowSel = signal<FlowSelection | null>(null);
@@ -470,6 +531,15 @@ export class Editor implements AfterViewInit, OnDestroy {
   loaded = signal(false);
   message = signal('');
   error = signal('');
+  /** The versions of the saved process, newest (current) first. */
+  versions = signal<ProcessVersion[]>([]);
+  private versionsAt = 0;
+  /** The version shown read-only on the canvas instead of the working copy. */
+  viewing = signal<ProcessVersion | null>(null);
+  /** The working copy (name and XML, unsaved edits included) while a version is viewed. */
+  private working: { name: string; xml: string } | null = null;
+  /** Set by "Restore this version": the next save stores the note "restored from version N". */
+  private restoredFrom = 0;
 
   async ngAfterViewInit() {
     const runner: RunnerConfig = { allowScript: this.api.isAdmin() };
@@ -509,17 +579,9 @@ export class Editor implements AfterViewInit, OnDestroy {
         this.name.set(p.name);
         xml = p.xml;
       }
-      await this.modeler.importXML(xml);
-      convertLegacy(
-        this.modeler.get<Moddle>('moddle'),
-        this.modeler
-          .get<{ getAll(): Element[] }>('elementRegistry')
-          .getAll()
-          .map((e) => e.businessObject as ModdleElement),
-      );
+      await this.importDiagram(xml);
       this.loadKeys();
       this.loaded.set(true);
-      this.select([]);
     } catch (e) {
       this.error.set('Could not load the process: ' + errorText(e));
     }
@@ -527,6 +589,103 @@ export class Editor implements AfterViewInit, OnDestroy {
 
   ngOnDestroy() {
     this.modeler?.destroy();
+  }
+
+  /** Shows xml on the canvas, with the old runner attributes converted, and the process settings in the panel. */
+  private async importDiagram(xml: string) {
+    await this.modeler!.importXML(xml);
+    convertLegacy(
+      this.modeler!.get<Moddle>('moddle'),
+      this.modeler!.get<{ getAll(): Element[] }>('elementRegistry')
+        .getAll()
+        .map((e) => e.businessObject as ModdleElement),
+    );
+    this.select([]);
+  }
+
+  protected showHistory() {
+    this.tab.set('history');
+    this.loadVersions();
+  }
+
+  private loadVersions() {
+    if (!this.savedId) return;
+    this.api.versions(this.savedId).subscribe({
+      next: (list) => {
+        this.versionsAt = Date.now();
+        this.versions.set(list);
+      },
+      error: (e) => this.error.set('Could not load the versions: ' + errorText(e)),
+    });
+  }
+
+  protected ago(iso: string): string {
+    return relativeTime(iso, this.versionsAt);
+  }
+
+  /** Read-only while a version is viewed: no keyboard shortcuts; the CSS of .read-only blocks the mouse. */
+  private setReadOnly(on: boolean) {
+    const keyboard = this.modeler!.get<{ bind(): void; unbind(): void }>('keyboard');
+    if (on) keyboard.unbind();
+    else keyboard.bind();
+  }
+
+  /** Shows version v read-only. The first view keeps the working copy, so "Back to current" can put it back. */
+  protected async view(v: ProcessVersion) {
+    this.error.set('');
+    this.busy.set(true);
+    try {
+      const full = await firstValueFrom(this.api.version(this.savedId, v.version));
+      if (!this.working) {
+        const { xml = '' } = await this.modeler!.saveXML({ format: true });
+        this.working = { name: this.name(), xml };
+      }
+      // Set before the import, so Save stays off even when the import fails.
+      this.viewing.set(full);
+      this.setReadOnly(true);
+      this.name.set(full.name);
+      await this.importDiagram(full.xml ?? '');
+    } catch (e) {
+      this.error.set(`Could not show version ${v.version}: ` + errorText(e));
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  /** Puts the working copy back on the canvas. */
+  protected async back() {
+    if (!this.working) return;
+    await this.leaveVersion(this.working);
+  }
+
+  /** Makes the viewed version the working copy; the next save stores it as a new version. */
+  protected async restore() {
+    const v = this.viewing();
+    if (!v) return;
+    // Imported again, so the working copy is the stored version even if the canvas was changed somehow.
+    if (await this.leaveVersion({ name: v.name, xml: v.xml ?? '' })) {
+      this.restoredFrom = v.version;
+      this.message.set(`Version ${v.version} restored; save to keep it.`);
+    }
+  }
+
+  /** Ends viewing with name and xml as the working copy; on an import error it stays in viewing. */
+  private async leaveVersion(copy: { name: string; xml: string }): Promise<boolean> {
+    this.error.set('');
+    this.busy.set(true);
+    try {
+      await this.importDiagram(copy.xml);
+      this.name.set(copy.name);
+      this.working = null;
+      this.viewing.set(null);
+      this.setReadOnly(false);
+      return true;
+    } catch (e) {
+      this.error.set('Could not load the diagram: ' + errorText(e));
+      return false;
+    } finally {
+      this.busy.set(false);
+    }
   }
 
   /** Opens the Properties tab with fresh data keys: they may have been edited on the Data tab. */
@@ -689,13 +848,16 @@ export class Editor implements AfterViewInit, OnDestroy {
     try {
       const { xml = '' } = await this.modeler!.saveXML({ format: true });
       if (this.savedId) {
-        await firstValueFrom(this.api.saveProcess(this.savedId, name, xml));
+        const note = this.restoredFrom ? `restored from version ${this.restoredFrom}` : '';
+        await firstValueFrom(this.api.saveProcess(this.savedId, name, xml, note));
+        this.restoredFrom = 0;
       } else {
         this.savedId = (await firstValueFrom(this.api.createProcess(name, xml))).id;
         // Same route, so the component (and modeler) is kept.
         this.router.navigate(['/processes', this.savedId], { replaceUrl: true });
       }
       this.message.set('Saved at ' + new Date().toLocaleTimeString());
+      if (this.tab() === 'history') this.loadVersions();
       return this.savedId;
     } catch (e) {
       this.error.set(errorText(e));

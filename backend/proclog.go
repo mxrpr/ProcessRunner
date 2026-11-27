@@ -49,7 +49,7 @@ func (w logWriter) Write(p []byte) (int, error) {
 
 // logFile returns the current log file of process id, or ErrNotFound when the process does not exist.
 func (s *Store) logFile(id string) (string, error) {
-	if _, err := s.dataFile(id); err != nil {
+	if err := processExists(s.db, id); err != nil {
 		return "", err
 	}
 	return filepath.Join(s.dir, "logs", id+".log"), nil
@@ -57,8 +57,7 @@ func (s *Store) logFile(id string) (string, error) {
 
 // appendLog appends line to the log of process id; when that would make the file larger than
 // maxLogSize, the file is first renamed to .log.1 (replacing the old one).
-// logMu makes concurrent runs append whole lines and rotate once, and keeps DeleteProcess from
-// racing a write that would recreate the file.
+// logMu makes concurrent runs append whole lines and rotate once.
 func (s *Store) appendLog(id string, line []byte) error {
 	s.logMu.Lock()
 	defer s.logMu.Unlock()
@@ -101,18 +100,4 @@ func (s *Store) LogTail(id string, n int) ([]string, error) {
 	}
 	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
 	return lines[max(0, len(lines)-n):], nil
-}
-
-// removeLogs deletes the log files of process id. The caller has already removed the process,
-// so under logMu no write can bring them back.
-func (s *Store) removeLogs(id string) error {
-	s.logMu.Lock()
-	defer s.logMu.Unlock()
-	path := filepath.Join(s.dir, "logs", id+".log")
-	for _, p := range []string{path, path + ".1"} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
 }

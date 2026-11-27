@@ -51,6 +51,8 @@ What else is included:
 - **Dashboard:** host CPU, memory, load and disk; the server's own memory; run counts; running processes;
   recent runs.
 - **Run log:** for every run, each step with its inputs, outputs, error and duration.
+- **Versions:** every save is kept as a version. The editor's History tab lists them, shows one read-only and
+  restores it; a deleted process can be undeleted by an admin.
 - **Logs:** the server log, plus one log file per process with an on/off switch and a level setting.
 - **Users and roles:** `viewer` (read only), `editor` (edit and run, but no script steps), `admin` (everything,
   including script steps, users and secrets).
@@ -59,10 +61,11 @@ What else is included:
 
 Architecture:
 
-- `backend/`: Go server (stdlib `net/http`). It provides the REST API, the process engine, auth, and file storage in `DATA_DIR`.
+- `backend/`: Go server (stdlib `net/http`). It provides the REST API, the process engine, auth, and storage in `DATA_DIR`.
 - `frontend/`: Angular UI with the [bpmn-js](https://bpmn.io) modeler. The server serves the built UI too.
 
-Everything is stored as JSON/XML files; there is no database. A run executes inside the HTTP request that
+Everything is stored in one SQLite file, `DATA_DIR/runner.db` (no database server); process logs are plain files,
+see [Data directory and backup](docs/configuration.md#data-directory-and-backup). A run executes inside the HTTP request that
 started it; a scheduled run (timer start) runs in the background.
 
 ## Installation from source
@@ -190,11 +193,11 @@ restriction beyond `editor`. A scheduled run has the current role of the user wh
 ### Data
 
 Each process has its own data: a flat map of string keys (1-64 characters of `A-Z a-z 0-9 _ . -`) to string
-values, stored in `DATA_DIR/pdata/<processId>.json`. A run reads and writes the data of the process it runs;
-deleting a process deletes its data. Edit it on the process page (`GET`/`PUT /api/processes/{id}/data`).
+values. A run reads and writes the data of the process it runs; a deleted process keeps its data until it is
+undeleted, see [Versions and delete](#versions-and-delete). Edit it on the process page (`GET`/`PUT /api/processes/{id}/data`).
 
-Older versions had one global `data.json`. On startup it is copied into every process that has no data
-file yet and then renamed to `data.json.migrated`.
+Older versions stored JSON files, the oldest one global `data.json`. They are imported once, see
+[Data directory and backup](docs/configuration.md#data-directory-and-backup).
 
 ### Elements
 
@@ -404,7 +407,7 @@ has `run=<runId>`; step lines also have `node=` (with the call prefix, as in the
 A called process logs its steps to its own log with its own settings; the caller's log gets the enter and leave
 lines. With `logEnabled="false"` nothing is written for that process (the server log still has run start and
 finish). Secret values are replaced by `[secret]`, as in the run log. Above 5 MiB the file is renamed to
-`<processId>.log.1` (replacing an older one) and a new file starts. Deleting a process deletes its log files.
+`<processId>.log.1` (replacing an older one) and a new file starts. A deleted process keeps its log files.
 
 `GET /api/processes/{id}/log?lines=N` (any logged-in user) returns `{lines: [...]}`, the last N lines
 (default 500, at most 5000) of the current file, oldest first; `[]` when there is no log yet, 404 for an
@@ -416,13 +419,14 @@ All `GET`, for any logged-in user:
 
 - `/api/processes`: `[{id, name, lastRun: {id, status, startedAt} | null, nextRun}]`, sorted by name; `nextRun` is
   the time of the next scheduled run, `null` without an enabled timer start. `GET /api/processes/{id}` also has
-  `savedBy`, the user who last saved the process.
+  `savedBy`, the user who last saved the process, and `currentVersion`.
 - `/api/runs`: the newest 50 runs of all processes (each with `processId`); `?process=<id>` gives the newest
   100 runs of one process.
 - `/api/runs/active`: runs in progress, oldest first:
   `[{id, processId, processName, startedBy, startedAt, currentNodeId, currentNodeName, stepCount}]`.
   Runs execute inside the `POST /api/processes/{id}/run` request; the run record has `startedBy` (username, or
-  `scheduler:<username>` for a scheduled run, which runs in the background).
+  `scheduler:<username>` for a scheduled run, which runs in the background) and `version`, the process version
+  that ran (missing on runs from before versions existed).
 - `/api/stats`:
   `{host: {cpuPercent, memTotalBytes, memUsedBytes, load1, load5, load15, uptimeSec, diskTotalBytes, diskFreeBytes, numCPU},
   server: {pid, uptimeSec, rssBytes, heapBytes, goroutines, goVersion},
@@ -430,6 +434,22 @@ All `GET`, for any logged-in user:
   Host values come from `/proc` (Linux; a value that cannot be read is 0) and the disk of `DATA_DIR`;
   CPU is sampled every 5 s (0 until the second sample). "Today" starts at local midnight. A run's duration is
   the sum of its top-level steps. Run counts are cached for 10 s and refreshed after every new run.
+
+### Versions and delete
+
+Every save (`PUT /api/processes/{id}`, optional `note` of at most 200 characters) adds a version; a save of the
+same name and XML by the same user adds none. Versions are kept forever.
+
+- `GET /api/processes/{id}/versions` (any logged-in user): `[{version, name, savedBy, savedAt, note}]`, newest first.
+- `GET /api/processes/{id}/versions/{v}`: one version with its `xml`; 404 for an unknown process or version.
+
+There is no restore route: the editor loads the old version and saves it as a new one (note
+`restored from version N`), so the usual save checks apply, such as the admin-only `run_bash_ps`.
+
+`DELETE /api/processes/{id}` (editor) is a soft delete: the process is then not found anywhere (list, editor,
+runs, schedule, `call_process`/`for_each`, data, log), but its versions, data, log files and runs are kept.
+Admins see deleted processes on the Processes page: `GET /api/processes/deleted` gives `[{id, name, deletedAt}]`,
+`POST /api/processes/{id}/undelete` brings one back with everything it had.
 
 ### Secrets (API)
 

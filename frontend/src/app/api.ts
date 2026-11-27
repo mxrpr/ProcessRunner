@@ -21,6 +21,22 @@ export interface Process {
   xml: string;
   /** The user who last saved it; scheduled runs run as this user. */
   savedBy: string;
+  currentVersion: number;
+}
+/** One saved state of a process; xml only from GET .../versions/{v}. */
+export interface ProcessVersion {
+  version: number;
+  name: string;
+  xml?: string;
+  savedBy: string;
+  savedAt: string;
+  note: string;
+}
+/** A soft-deleted process (admin list). */
+export interface DeletedProcess {
+  id: string;
+  name: string;
+  deletedAt: string;
 }
 export interface Step {
   nodeId: string;
@@ -39,6 +55,8 @@ export interface Run {
   error: string;
   startedAt: string;
   startedBy: string;
+  /** The process version that ran; runs from before versions existed have none. */
+  version?: number;
   steps: Step[];
 }
 /** A run that has not finished yet (GET /api/runs/active). */
@@ -132,11 +150,28 @@ export class Api {
   createProcess(name: string, xml: string) {
     return this.http.post<Process>('/api/processes', { name, xml });
   }
-  saveProcess(id: string, name: string, xml: string) {
-    return this.http.put(`/api/processes/${encodeURIComponent(id)}`, { name, xml });
+  /** Saves a new version; the note is stored with it. */
+  saveProcess(id: string, name: string, xml: string, note = '') {
+    return this.http.put<Process>(`/api/processes/${encodeURIComponent(id)}`, { name, xml, note });
   }
+  /** Soft delete: an admin can undelete it. */
   deleteProcess(id: string) {
     return this.http.delete(`/api/processes/${encodeURIComponent(id)}`);
+  }
+  deletedProcesses() {
+    return this.http.get<DeletedProcess[]>('/api/processes/deleted');
+  }
+  undeleteProcess(id: string) {
+    return this.http.post(`/api/processes/${encodeURIComponent(id)}/undelete`, {});
+  }
+  /** Newest first, without xml. */
+  versions(id: string) {
+    return this.http.get<ProcessVersion[]>(`/api/processes/${encodeURIComponent(id)}/versions`);
+  }
+  version(id: string, version: number) {
+    return this.http.get<ProcessVersion>(
+      `/api/processes/${encodeURIComponent(id)}/versions/${version}`,
+    );
   }
   runProcess(id: string) {
     return this.http.post<Run>(`/api/processes/${encodeURIComponent(id)}/run`, {});

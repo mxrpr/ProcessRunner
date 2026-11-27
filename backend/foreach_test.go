@@ -114,8 +114,8 @@ func TestForEachLimits(t *testing.T) {
 	s := newStore(t, nil)
 	// A for_each calling itself with one item nests until the depth cap.
 	self := saveProcess(t, s, doc(start, stop, flow("start", "stop")))
-	if err := s.UpdateProcess(Process{ID: self, Name: "self", XML: doc(start,
-		forEachTask("fe", self, "", in("items", "text", "a")), stop, flow("start", "fe"), flow("fe", "stop"))}); err != nil {
+	if _, err := s.UpdateProcess(Process{ID: self, Name: "self", XML: doc(start,
+		forEachTask("fe", self, "", in("items", "text", "a")), stop, flow("start", "fe"), flow("fe", "stop"))}, ""); err != nil {
 		t.Fatal(err)
 	}
 	p, _ := s.GetProcess(self)

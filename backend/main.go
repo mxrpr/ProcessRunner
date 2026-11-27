@@ -147,9 +147,13 @@ func routes(s *Store, a *Auth, sched *scheduler, staticDir string) http.Handler 
 	mux.HandleFunc("GET /api/me", a.require("viewer", h.me))
 	mux.HandleFunc("GET /api/processes", a.require("viewer", h.listProcesses))
 	mux.HandleFunc("POST /api/processes", a.require("editor", h.createProcess))
+	mux.HandleFunc("GET /api/processes/deleted", a.require("admin", h.listDeleted))
 	mux.HandleFunc("GET /api/processes/{id}", a.require("viewer", h.getProcess))
 	mux.HandleFunc("PUT /api/processes/{id}", a.require("editor", h.updateProcess))
 	mux.HandleFunc("DELETE /api/processes/{id}", a.require("editor", h.deleteProcess))
+	mux.HandleFunc("POST /api/processes/{id}/undelete", a.require("admin", h.undeleteProcess))
+	mux.HandleFunc("GET /api/processes/{id}/versions", a.require("viewer", h.listVersions))
+	mux.HandleFunc("GET /api/processes/{id}/versions/{v}", a.require("viewer", h.getVersion))
 	mux.HandleFunc("POST /api/processes/{id}/run", a.require("editor", h.runProcess))
 	mux.HandleFunc("GET /api/processes/{id}/data", a.require("viewer", h.getData))
 	mux.HandleFunc("PUT /api/processes/{id}/data", a.require("editor", h.putData))
@@ -295,41 +299,46 @@ func (h *api) listProcesses(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// checkedProcess reads {name,xml}, validates both and applies the bash rule for the caller's role.
-func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, bool) {
-	var p Process
-	if !readJSON(w, r, &p) {
-		return p, false
+// checkedProcess reads {name,xml,note}, validates them and applies the bash rule for the caller's role.
+// It returns the process (name and xml only) and the note.
+func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, string, bool) {
+	var in struct{ Name, XML, Note string }
+	if !readJSON(w, r, &in) {
+		return Process{}, "", false
 	}
-	p.Name = strings.TrimSpace(p.Name)
+	p := Process{Name: strings.TrimSpace(in.Name), XML: in.XML}
 	if p.Name == "" || utf8.RuneCountInString(p.Name) > maxNameLen {
 		httpError(w, http.StatusBadRequest, "name must be 1 to 200 characters")
-		return p, false
+		return p, "", false
+	}
+	if utf8.RuneCountInString(in.Note) > maxNameLen {
+		httpError(w, http.StatusBadRequest, "note must be at most 200 characters")
+		return p, "", false
 	}
 	g, err := parseBPMN(p.XML)
 	if err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
-		return p, false
+		return p, "", false
 	}
 	for _, id := range g.Calls() {
 		if _, err := h.s.GetProcess(id); errors.Is(err, ErrNotFound) {
 			httpError(w, http.StatusBadRequest, "called process "+id+" does not exist")
-			return p, false
+			return p, "", false
 		} else if err != nil {
 			internalError(w, err)
-			return p, false
+			return p, "", false
 		}
 	}
 	if names := g.Secrets(); len(names) > 0 {
 		secrets, err := h.s.LoadSecrets()
 		if err != nil {
 			internalError(w, err)
-			return p, false
+			return p, "", false
 		}
 		for _, name := range names {
 			if _, ok := secrets[name]; !ok {
 				httpError(w, http.StatusBadRequest, "secret "+name+" does not exist")
-				return p, false
+				return p, "", false
 			}
 		}
 	}
@@ -337,9 +346,9 @@ func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, b
 	// process runs.
 	if g.HasScript() && currentUser(r).Role != "admin" {
 		httpError(w, http.StatusForbidden, "only admins may save processes with a run_bash_ps step")
-		return p, false
+		return p, "", false
 	}
-	return p, true
+	return p, strings.TrimSpace(in.Note), true
 }
 
 // reachesScript reports whether g, or a process it reaches through call_process or for_each, has a
@@ -373,7 +382,7 @@ func reachesScript(s *Store, g *Graph) (bool, error) {
 }
 
 func (h *api) createProcess(w http.ResponseWriter, r *http.Request) {
-	p, ok := h.checkedProcess(w, r)
+	p, _, ok := h.checkedProcess(w, r)
 	if !ok {
 		return
 	}
@@ -394,13 +403,16 @@ func (h *api) getProcess(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p)
 }
 
+// updateProcess saves a new version. Restoring an old version is a save of its name and xml from the
+// editor, so it passes the same checks as any other save.
 func (h *api) updateProcess(w http.ResponseWriter, r *http.Request) {
-	p, ok := h.checkedProcess(w, r)
+	p, note, ok := h.checkedProcess(w, r)
 	if !ok {
 		return
 	}
 	p.ID, p.SavedBy = r.PathValue("id"), currentUser(r).Username
-	if err := h.s.UpdateProcess(p); err != nil {
+	p, err := h.s.UpdateProcess(p, note)
+	if err != nil {
 		storeError(w, err)
 		return
 	}
@@ -413,6 +425,46 @@ func (h *api) deleteProcess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *api) listDeleted(w http.ResponseWriter, r *http.Request) {
+	list, err := h.s.ListDeletedProcesses()
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *api) undeleteProcess(w http.ResponseWriter, r *http.Request) {
+	if err := h.s.UndeleteProcess(r.PathValue("id")); err != nil {
+		storeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *api) listVersions(w http.ResponseWriter, r *http.Request) {
+	list, err := h.s.ListVersions(r.PathValue("id"))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *api) getVersion(w http.ResponseWriter, r *http.Request) {
+	v, err := strconv.Atoi(r.PathValue("v"))
+	if err != nil {
+		httpError(w, http.StatusNotFound, "not found")
+		return
+	}
+	pv, err := h.s.GetVersion(r.PathValue("id"), v)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, pv)
 }
 
 func (h *api) runProcess(w http.ResponseWriter, r *http.Request) {

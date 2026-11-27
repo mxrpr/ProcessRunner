@@ -23,13 +23,28 @@ Environment variables, read at startup:
 | Variable | Default | Meaning |
 |---|---|---|
 | `ADDR` | `127.0.0.1:8080` (`./start.sh` and Docker: `0.0.0.0:8080`) | listen address |
-| `DATA_DIR` | `./data` (Docker: `/data`) | where processes, runs, data, logs, users and secrets are stored |
+| `DATA_DIR` | `./data` (Docker: `/data`) | where processes, runs, data, logs, users and secrets are stored, see [Data directory and backup](#data-directory-and-backup) |
 | `STATIC_DIR` | `../frontend/dist/frontend/browser` | the built UI |
 | `LOG_LEVEL` | `info` | server log level: `debug`, `info`, `warn`, `error` |
 | `SMTP_HOST`, `SMTP_PORT` (25), `SMTP_FROM`, `SMTP_USER`, `SMTP_PASS` | | fallback mail server for processes without their own SMTP settings |
 
 The server speaks plain HTTP. Passwords and session cookies are not encrypted on the network, so put a TLS
 reverse proxy (nginx, Caddy, Traefik) in front of it when it is reachable from other machines.
+
+### Data directory and backup
+
+- `DATA_DIR/runner.db` (SQLite, mode 0600) holds processes with all their versions, their data, runs, users and
+  secrets. The files `runner.db-wal` and `runner.db-shm` next to it belong to it while the server runs.
+- `DATA_DIR/logs/` holds the process logs as plain files, see [Logging](#logging).
+- **Backup:** while the server runs, use `sqlite3 runner.db ".backup backup.db"` or
+  `sqlite3 runner.db "VACUUM INTO 'backup.db'"`. Do not copy `runner.db` itself while the server runs: a copy
+  taken during a write can be broken or miss the newest changes. Copy `logs/` as it is.
+- **Import from older versions:** older versions stored JSON files (`processes/`, `pdata/`, `runs/`,
+  `users.json`, `secrets.json`; a global `data.json` goes to every process without its own data). The first
+  start imports all of them into `runner.db` in one step, logs the counts, and renames them to `*.migrated`.
+  They are not read again, so delete them once you have checked the result. A file that cannot be read stops
+  the start with an error naming it, and nothing is imported. An older server version does not read
+  `runner.db`.
 
 ## Secrets
 

@@ -33,7 +33,9 @@ type Run struct {
 	Error     string    `json:"error"`
 	StartedAt time.Time `json:"startedAt"`
 	StartedBy string    `json:"startedBy"`
-	Steps     []Step    `json:"steps"`
+	// Version is the process version that ran; runs recorded before versions existed have none.
+	Version int    `json:"version,omitempty"`
+	Steps   []Step `json:"steps"`
 }
 
 // ActiveRun is a run in progress, as listed by GET /api/runs/active.
@@ -112,7 +114,8 @@ type runner struct {
 // run; without it run_bash_ps steps fail, also inside called processes. The run is listed in
 // s.active while it executes. Start and finish go to the system log and to the process log.
 func execute(ctx context.Context, s *Store, g *Graph, p Process, startedBy string, admin bool) *Run {
-	run := &Run{ID: NewRunID(), ProcessID: p.ID, Status: "ok", StartedAt: time.Now().UTC(), StartedBy: startedBy, Steps: []Step{}}
+	run := &Run{ID: NewRunID(), ProcessID: p.ID, Status: "ok", StartedAt: time.Now().UTC(), StartedBy: startedBy,
+		Version: p.CurrentVersion, Steps: []Step{}}
 	s.active.add(ActiveRun{ID: run.ID, ProcessID: p.ID, ProcessName: p.Name, StartedBy: startedBy, StartedAt: run.StartedAt})
 	defer s.active.remove(run.ID)
 	r := &runner{ctx: ctx, s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin,

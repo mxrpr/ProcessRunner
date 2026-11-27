@@ -250,36 +250,33 @@ func TestAPIProcessLog(t *testing.T) {
 	}
 }
 
-func TestDeleteProcessRemovesLog(t *testing.T) {
+// A deleted process keeps its log files, but its log can neither be read nor written until it is undeleted.
+func TestDeleteProcessKeepsLog(t *testing.T) {
 	e := newAPI(t)
-	ed := e.login("ed")
-	var ids []string
-	for range 2 {
-		code, body := e.do(ed, "POST", "/api/processes", processBody(t, "p", plainXML))
-		expect(t, "create", code, 201, body)
-		var p Process
-		json.Unmarshal([]byte(body), &p)
-		code, body = e.do(ed, "POST", "/api/processes/"+p.ID+"/run", "")
-		expect(t, "run", code, 200, body)
-		ids = append(ids, p.ID)
-	}
-	path := filepath.Join(e.s.dir, "logs", ids[0]+".log")
-	if err := os.WriteFile(path+".1", []byte("old\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	code, body := e.do(ed, "DELETE", "/api/processes/"+ids[0], "")
+	root, ed := e.login("root"), e.login("ed")
+	code, body := e.do(ed, "POST", "/api/processes", processBody(t, "p", plainXML))
+	expect(t, "create", code, 201, body)
+	var p Process
+	json.Unmarshal([]byte(body), &p)
+	code, body = e.do(ed, "POST", "/api/processes/"+p.ID+"/run", "")
+	expect(t, "run", code, 200, body)
+	before := readLog(t, e.s, p.ID)
+	code, body = e.do(ed, "DELETE", "/api/processes/"+p.ID, "")
 	expect(t, "delete", code, 204, body)
-	for _, p := range []string{path, path + ".1"} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Errorf("%s survived the delete: %v", p, err)
-		}
-	}
-	if readLog(t, e.s, ids[1]) == "" {
-		t.Error("the other process lost its log")
-	}
-	// A run still going cannot bring the file back.
-	if err := e.s.appendLog(ids[0], []byte("late\n")); err != ErrNotFound {
+	code, body = e.do(ed, "GET", "/api/processes/"+p.ID+"/log", "")
+	expect(t, "log of a deleted process", code, 404, body)
+	// A run still going cannot write to it.
+	if err := e.s.appendLog(p.ID, []byte("late\n")); err != ErrNotFound {
 		t.Errorf("append after delete: %v", err)
+	}
+	if got := readLog(t, e.s, p.ID); got != before || before == "" {
+		t.Errorf("log after delete = %q, want %q", got, before)
+	}
+	code, body = e.do(root, "POST", "/api/processes/"+p.ID+"/undelete", "")
+	expect(t, "undelete", code, 204, body)
+	code, body = e.do(ed, "GET", "/api/processes/"+p.ID+"/log", "")
+	if code != 200 || !strings.Contains(body, "run started") {
+		t.Errorf("log after undelete: %d %s", code, body)
 	}
 }
 

@@ -31,7 +31,7 @@ type session struct {
 	expires  time.Time
 }
 
-// Auth holds users (mirrored to users.json) and sessions.
+// Auth holds users (mirrored to the users table) and sessions.
 // shortcut: sessions are lost when the server restarts; persist them if that becomes annoying.
 type Auth struct {
 	store    *Store

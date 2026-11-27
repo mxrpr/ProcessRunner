@@ -17,8 +17,7 @@ func newStore(t *testing.T, data map[string]string) *Store {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path, _ := s.file("processes", "p1")
-	if err := writeFileAtomic(path, Process{ID: "p1", Name: "p1"}); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO processes(id, name, xml, saved_by) VALUES('p1', 'p1', '', '')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ReplaceData("p1", data); err != nil {
@@ -38,7 +37,7 @@ func mustRun(t *testing.T, s *Store, xml string) (*Run, map[string]string) {
 		t.Fatal(err)
 	}
 	p := Process{ID: "p1", Name: "p1", XML: xml}
-	if err := s.UpdateProcess(p); err != nil {
+	if _, err := s.UpdateProcess(p, ""); err != nil {
 		t.Fatal(err)
 	}
 	run := execute(context.Background(), s, g, p, "tester", true)
@@ -301,8 +300,8 @@ func TestEngineCallFailures(t *testing.T) {
 func TestEngineCallDepthCap(t *testing.T) {
 	s := newStore(t, nil)
 	id := saveProcess(t, s, doc(start, stop, flow("start", "stop")))
-	if err := s.UpdateProcess(Process{ID: id, Name: "self", XML: doc(start, callTask("c", id), stop,
-		flow("start", "c"), flow("c", "stop"))}); err != nil {
+	if _, err := s.UpdateProcess(Process{ID: id, Name: "self", XML: doc(start, callTask("c", id), stop,
+		flow("start", "c"), flow("c", "stop"))}, ""); err != nil {
 		t.Fatal(err)
 	}
 	p, _ := s.GetProcess(id)

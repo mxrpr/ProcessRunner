@@ -2,31 +2,32 @@ package main
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	_ "modernc.org/sqlite" // pure Go, so the Docker image keeps building with CGO_ENABLED=0
 )
 
 var ErrNotFound = errors.New("not found")
 
-// idRe guards every id that becomes part of a file name (no path traversal).
+// idRe guards every id; process ids become part of a log file name (no path traversal).
 var idRe = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
 const (
 	maxRunsListed    = 100 // runs of one process
 	maxAllRunsListed = 50  // runs across all processes
-	runIndexTTL      = 10 * time.Second
 )
 
 type Process struct {
@@ -36,26 +37,38 @@ type Process struct {
 	// SavedBy is the user who last saved the process (set by the API, not by the client); scheduled runs
 	// run as this user.
 	SavedBy string `json:"savedBy"`
+	// CurrentVersion is the number of the version that name, xml and savedBy are a copy of.
+	CurrentVersion int `json:"currentVersion"`
 }
 
-// Store keeps everything as JSON files under one directory, plus the in-memory list of active runs.
+// ProcessVersion is one saved state of a process; versions are only ever added, never changed.
+type ProcessVersion struct {
+	Version int    `json:"version"`
+	Name    string `json:"name"`
+	XML     string `json:"xml,omitempty"` // only in GetVersion: the list leaves it out
+	SavedBy string `json:"savedBy"`
+	SavedAt string `json:"savedAt"` // RFC 3339, UTC
+	Note    string `json:"note"`
+}
+
+// DeletedProcess is a soft-deleted process, as the admin list shows it.
+type DeletedProcess struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	DeletedAt string `json:"deletedAt"` // RFC 3339, UTC
+}
+
+// Store keeps everything in one SQLite database (DATA_DIR/runner.db), except the process logs, which are
+// files under DATA_DIR/logs, and the list of active runs, which is in memory.
 type Store struct {
 	dir    string
-	mu     sync.Mutex // process create/update/delete; taken before dataMu
-	dataMu sync.Mutex // pdata/*.json read-modify-write, shared by all runs
-	secMu  sync.Mutex // secrets.json read-modify-write
-	logMu  sync.Mutex // logs/*.log append and rotation, shared by all runs; taken after dataMu
+	db     *sql.DB
+	logMu  sync.Mutex // logs/*.log append and rotation, shared by all runs
 	active activeRuns
 	// procGen counts process creates, updates and deletes, so the scheduler knows when to read them again.
 	procGen atomic.Int64
 
 	logFailing atomic.Bool // a process log write failed and was reported; see logWriter
-
-	runsMu   sync.Mutex // runIndex cache
-	runsGen  atomic.Int64
-	runsAt   time.Time
-	runsSeen int64 // runsGen the cache was built from
-	runs     []RunSummary
 }
 
 // Secret is a password or API key that the engine sends only to Host
@@ -65,85 +78,306 @@ type Secret struct {
 	Host  string `json:"host"`
 }
 
+// migrations are the schema steps in order; PRAGMA user_version counts the steps already applied.
+// Never change a released step: append a new one.
+var migrations = []string{`
+CREATE TABLE processes(
+	id       TEXT PRIMARY KEY,
+	name     TEXT NOT NULL,
+	xml      TEXT NOT NULL,
+	saved_by TEXT NOT NULL
+) STRICT;
+CREATE TABLE process_data(
+	process_id TEXT NOT NULL REFERENCES processes(id) ON DELETE CASCADE,
+	key        TEXT NOT NULL,
+	value      TEXT NOT NULL,
+	PRIMARY KEY(process_id, key)
+) STRICT, WITHOUT ROWID;
+-- No foreign key on process_id: runs outlive their process.
+-- started_at is RFC 3339 with the zone it was recorded in, so it does not sort; id does.
+CREATE TABLE runs(
+	id          TEXT PRIMARY KEY,
+	process_id  TEXT NOT NULL,
+	status      TEXT NOT NULL,
+	started_at  TEXT NOT NULL,
+	duration_ms INTEGER NOT NULL,
+	run         TEXT NOT NULL -- the whole Run as JSON
+) STRICT;
+-- Serves ListRuns of one process, and holds every column RunIndex reads, so that scan skips the run JSON.
+CREATE INDEX runs_summary ON runs(process_id, id, status, started_at, duration_ms);
+CREATE TABLE users(
+	username TEXT PRIMARY KEY,
+	hash     TEXT NOT NULL,
+	role     TEXT NOT NULL
+) STRICT;
+CREATE TABLE secrets(
+	name  TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	host  TEXT NOT NULL
+) STRICT;
+CREATE TABLE meta(
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+) STRICT;
+`, `
+-- Every save of a process; processes keeps a copy of the current one (current_version), so reads need no join.
+-- shortcut: versions are kept forever (no retention); add a cleanup when the table gets large.
+CREATE TABLE process_versions(
+	process_id TEXT NOT NULL REFERENCES processes(id),
+	version    INTEGER NOT NULL,
+	name       TEXT NOT NULL,
+	xml        TEXT NOT NULL,
+	saved_by   TEXT NOT NULL,
+	saved_at   TEXT NOT NULL, -- RFC 3339, UTC
+	note       TEXT NOT NULL,
+	PRIMARY KEY(process_id, version)
+) STRICT;
+ALTER TABLE processes ADD COLUMN current_version INTEGER NOT NULL DEFAULT 0;
+-- NULL: live. Set: soft-deleted at that time (RFC 3339, UTC); the process then counts as not found.
+ALTER TABLE processes ADD COLUMN deleted_at TEXT;
+INSERT INTO process_versions(process_id, version, name, xml, saved_by, saved_at, note)
+	SELECT id, 1, name, xml, saved_by, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), '' FROM processes;
+UPDATE processes SET current_version = 1;
+`}
+
 func NewStore(dir string) (*Store, error) {
-	for _, d := range []string{"processes", "runs", "pdata", "logs"} {
-		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "logs"), 0o700); err != nil {
+		return nil, err
+	}
+	db, err := openDB(filepath.Join(dir, "runner.db"))
+	if err != nil {
+		return nil, fmt.Errorf("open runner.db: %w", err)
+	}
+	s := &Store{dir: dir, db: db}
+	if err := s.importJSON(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// openDB opens (or creates, with mode 0600) the database at path and brings its schema up to date.
+func openDB(path string) (*sql.DB, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	// SQLite would create the file with mode 0644; its -wal and -shm files copy the mode of this file.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	// The pragmas are in the DSN so that every connection gets them (foreign_keys is per connection).
+	// synchronous=FULL syncs every commit, as the JSON files were: the import renames the old files only
+	// after its commit, so a power loss must not undo that commit. WAL lets a backup read while runs write.
+	// busy_timeout and immediate transactions make a write wait for another program's lock (sqlite3 .backup)
+	// instead of failing with SQLITE_BUSY.
+	q := url.Values{
+		"_pragma": {"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)", "foreign_keys(1)"},
+		"_txlock": {"immediate"},
+	}
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}).String())
+	if err != nil {
+		return nil, err
+	}
+	// One connection: SQLite has one writer anyway, and the queue in database/sql never returns SQLITE_BUSY
+	// to a run. Do not query s.db inside inTx or while rows are open: that would wait for itself.
+	// shortcut: reads wait for writes too (each is well under a millisecond here); add a read-only pool
+	// if a slow query ever holds up the runs.
+	db.SetMaxOpenConns(1)
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func migrate(db *sql.DB) error {
+	var v int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		return err
+	}
+	if v > len(migrations) {
+		return fmt.Errorf("schema version %d is newer than this server knows (%d)", v, len(migrations))
+	}
+	for ; v < len(migrations); v++ {
+		err := inTx(db, func(tx *sql.Tx) error {
+			_, err := tx.Exec(migrations[v] + fmt.Sprintf(`; PRAGMA user_version = %d`, v+1))
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("schema step %d: %w", v+1, err)
+		}
+	}
+	return nil
+}
+
+// inTx runs fn in one transaction: all of its writes are kept, or none.
+func inTx(db *sql.DB, fn func(tx *sql.Tx) error) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // no-op after Commit
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// oldFiles are the files and directories of the JSON storage that was used before SQLite.
+var oldFiles = []string{"processes", "pdata", "runs", "users.json", "secrets.json", "data.json"}
+
+// importJSON moves the old JSON storage into the database, once. Everything is inserted in one
+// transaction together with the json_import flag, so a failed import changes nothing and a committed one
+// never runs again. Only then are the old files renamed to *.migrated (never deleted); after a crash in
+// between, the next start sees the flag and only finishes the renames.
+func (s *Store) importJSON() error {
+	var done string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'json_import'`).Scan(&done)
+	if errors.Is(err, sql.ErrNoRows) {
+		var counts []any // nil when there was nothing to import
+		err = inTx(s.db, func(tx *sql.Tx) (err error) {
+			counts, err = s.importTx(tx)
+			return err
+		})
+		if err == nil && counts != nil {
+			slog.Info("imported the old JSON files into runner.db; renaming them to *.migrated", counts...)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("import old JSON files: %w", err)
+	}
+	for _, name := range oldFiles {
+		old := filepath.Join(s.dir, name)
+		if _, err := os.Lstat(old); err != nil {
+			continue
+		}
+		// os.Rename would replace an existing file, and that one may be the only copy of older data.
+		_, err := os.Lstat(old + ".migrated")
+		if err == nil {
+			err = errors.New("the .migrated name is taken")
+		} else {
+			err = os.Rename(old, old+".migrated")
+		}
+		if err != nil {
+			slog.Warn("old file not renamed; it is no longer read", "file", old, "err", err)
+		}
+	}
+	return nil
+}
+
+// importTx inserts the content of oldFiles and the json_import flag, and returns the counts to log;
+// with none of oldFiles present it does nothing. A file that cannot be read or parsed is an error naming it.
+func (s *Store) importTx(tx *sql.Tx) ([]any, error) {
+	found := false
+	for _, name := range oldFiles {
+		if _, err := os.Lstat(filepath.Join(s.dir, name)); err == nil {
+			found = true
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	}
-	s := &Store{dir: dir}
-	return s, s.migrateData()
+	if !found {
+		return nil, nil
+	}
+	old := func(elem ...string) string { return filepath.Join(append([]string{s.dir}, elem...)...) }
+
+	// data.json was the data of all processes in older versions: it goes to every process without its own.
+	global, err := loadMap(old("data.json"))
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	procs, err := oldIDs(old("processes"))
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range procs {
+		var p Process
+		if err := readJSONFile(old("processes", id+".json"), &p); err != nil {
+			return nil, err
+		}
+		// A data file without a process is not imported: it was unreachable before, too.
+		data, err := loadMap(old("pdata", id+".json"))
+		if errors.Is(err, ErrNotFound) {
+			data, err = global, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		err = insertProcess(tx, Process{ID: id, Name: p.Name, XML: p.XML, SavedBy: p.SavedBy})
+		if err == nil {
+			err = putData(tx, id, data)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("process %s: %w", id, err)
+		}
+	}
+	runs, err := oldIDs(old("runs"))
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range runs {
+		var r Run
+		if err := readJSONFile(old("runs", id+".json"), &r); err != nil {
+			return nil, err
+		}
+		row, err := runRow(id, &r)
+		if err == nil {
+			_, err = tx.Exec(`INSERT INTO runs`+runCols, row...)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("run %s: %w", id, err)
+		}
+	}
+	var users []User
+	if err := readJSONFile(old("users.json"), &users); err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	for _, u := range users {
+		if _, err := tx.Exec(`INSERT INTO users(username, hash, role) VALUES(?, ?, ?)`, u.Username, u.Hash, u.Role); err != nil {
+			return nil, fmt.Errorf("user %q of users.json: %w", u.Username, err)
+		}
+	}
+	var secrets map[string]Secret
+	if err := readJSONFile(old("secrets.json"), &secrets); err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	for name, sec := range secrets {
+		if _, err := tx.Exec(`INSERT INTO secrets(name, value, host) VALUES(?, ?, ?)`, name, sec.Value, sec.Host); err != nil {
+			return nil, fmt.Errorf("secret %q of secrets.json: %w", name, err)
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES('json_import', ?)`, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return nil, err
+	}
+	return []any{"processes", len(procs), "runs", len(runs), "users", len(users), "secrets", len(secrets),
+		"dataJSONKeys", len(global)}, nil
 }
 
-// migrateData copies the old global data.json into every process that has no data file yet,
-// then renames it to data.json.migrated. A crash in between is repaired by the next start:
-// processes already copied have a file and are skipped.
-func (s *Store) migrateData() error {
-	old := filepath.Join(s.dir, "data.json")
-	m, err := loadMap(old)
-	if errors.Is(err, ErrNotFound) {
-		return nil
+// oldIDs returns the ids of the <id>.json files in dir; none when dir does not exist.
+// Other files (leftover temporary files) were never read by the JSON storage either.
+func oldIDs(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
-	if err != nil {
-		return fmt.Errorf("migrate data: %w", err)
-	}
-	entries, err := os.ReadDir(filepath.Join(s.dir, "processes"))
-	if err != nil {
-		return fmt.Errorf("migrate data: %w", err)
-	}
-	n := 0
+	var ids []string
 	for _, e := range entries {
-		id, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || !idRe.MatchString(id) {
-			continue
+		if id, ok := strings.CutSuffix(e.Name(), ".json"); ok && idRe.MatchString(id) {
+			ids = append(ids, id)
 		}
-		path := filepath.Join(s.dir, "pdata", id+".json")
-		if _, err := os.Stat(path); err == nil {
-			continue
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("migrate data: %w", err)
-		}
-		if err := writeFileAtomic(path, m); err != nil {
-			return fmt.Errorf("migrate data: %w", err)
-		}
-		n++
 	}
-	if err := os.Rename(old, old+".migrated"); err != nil {
-		return fmt.Errorf("migrate data: %w", err)
-	}
-	slog.Info("migrated data.json into the processes without data; renamed it to data.json.migrated", "keys", len(m), "processes", n)
-	return nil
+	return ids, nil
 }
 
 func randHex(n int) string {
 	b := make([]byte, n)
 	rand.Read(b) // crypto/rand.Read never returns an error since Go 1.24
 	return hex.EncodeToString(b)
-}
-
-// writeFileAtomic replaces path in one step so readers and crashes never see a half-written file.
-func writeFileAtomic(path string, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name()) // no-op after a successful rename
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
 }
 
 func readJSONFile(path string, v any) error {
@@ -155,200 +389,9 @@ func readJSONFile(path string, v any) error {
 		return err
 	}
 	if err := json.Unmarshal(b, v); err != nil {
-		return fmt.Errorf("%s: %w", filepath.Base(path), err)
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	return nil
-}
-
-func (s *Store) file(kind, id string) (string, error) {
-	if !idRe.MatchString(id) {
-		return "", ErrNotFound
-	}
-	return filepath.Join(s.dir, kind, id+".json"), nil
-}
-
-func (s *Store) GetProcess(id string) (Process, error) {
-	var p Process
-	path, err := s.file("processes", id)
-	if err == nil {
-		err = readJSONFile(path, &p)
-	}
-	return p, err
-}
-
-// ListProcesses returns id and name only, sorted by name.
-func (s *Store) ListProcesses() ([]Process, error) {
-	entries, err := os.ReadDir(filepath.Join(s.dir, "processes"))
-	if err != nil {
-		return nil, err
-	}
-	list := []Process{}
-	for _, e := range entries {
-		id, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || !idRe.MatchString(id) {
-			continue
-		}
-		p, err := s.GetProcess(id)
-		if errors.Is(err, ErrNotFound) { // deleted meanwhile
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		list = append(list, Process{ID: p.ID, Name: p.Name})
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-	return list, nil
-}
-
-func (s *Store) CreateProcess(name, xml, savedBy string) (Process, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer s.procGen.Add(1)
-	p := Process{ID: randHex(8), Name: name, XML: xml, SavedBy: savedBy}
-	path, _ := s.file("processes", p.ID)
-	return p, writeFileAtomic(path, p)
-}
-
-func (s *Store) UpdateProcess(p Process) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	path, err := s.file("processes", p.ID)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Stat(path); err != nil {
-		return ErrNotFound
-	}
-	defer s.procGen.Add(1)
-	return writeFileAtomic(path, p)
-}
-
-// DeleteProcess removes the process, its data and its log files. dataMu is held so no data write
-// recreates the data file in between (data writes check that the process exists).
-func (s *Store) DeleteProcess(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.dataMu.Lock()
-	defer s.dataMu.Unlock()
-	path, err := s.file("processes", id)
-	if err != nil {
-		return err
-	}
-	defer s.procGen.Add(1)
-	err = os.Remove(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(filepath.Join(s.dir, "pdata", id+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return s.removeLogs(id)
-}
-
-// NewRunID sorts by time when compared as strings (fixed 19-digit nanoseconds until 2286).
-func NewRunID() string {
-	return fmt.Sprintf("%d-%s", time.Now().UnixNano(), randHex(4))
-}
-
-func (s *Store) SaveRun(r *Run) error {
-	path, err := s.file("runs", r.ID)
-	if err != nil {
-		return err
-	}
-	defer s.runsGen.Add(1) // invalidates the runIndex cache
-	return writeFileAtomic(path, r)
-}
-
-func (s *Store) GetRun(id string) (*Run, error) {
-	var r Run
-	path, err := s.file("runs", id)
-	if err == nil {
-		err = readJSONFile(path, &r)
-	}
-	return &r, err
-}
-
-// ListRuns returns the newest maxRunsListed runs of one process, or with processID "" the newest
-// maxAllRunsListed runs of all processes, newest first.
-// shortcut: scans every run file of all processes; keep a per-process index if runs/ grows past ~10k files.
-func (s *Store) ListRuns(processID string) ([]*Run, error) {
-	limit := maxRunsListed
-	if processID == "" {
-		limit = maxAllRunsListed
-	}
-	entries, err := os.ReadDir(filepath.Join(s.dir, "runs"))
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() > entries[j].Name() })
-	list := []*Run{}
-	for _, e := range entries {
-		id, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || !idRe.MatchString(id) {
-			continue
-		}
-		r, err := s.GetRun(id)
-		if err != nil {
-			return nil, err
-		}
-		if processID == "" || r.ProcessID == processID {
-			list = append(list, r)
-			if len(list) == limit {
-				break
-			}
-		}
-	}
-	return list, nil
-}
-
-// RunSummary is what the dashboard and the stats need of a run.
-type RunSummary struct {
-	ID         string    `json:"id"`
-	ProcessID  string    `json:"-"`
-	Status     string    `json:"status"`
-	StartedAt  time.Time `json:"startedAt"`
-	DurationMs int64     `json:"-"`
-}
-
-// RunIndex returns a summary of every run, in no particular order; callers must not modify the slice.
-// SaveRun invalidates the cache.
-// shortcut: reads every run file (up to once per runIndexTTL, and after each new run); keep an index file
-// updated by SaveRun if runs/ grows past ~10k files.
-func (s *Store) RunIndex() ([]RunSummary, error) {
-	s.runsMu.Lock()
-	defer s.runsMu.Unlock()
-	gen := s.runsGen.Load() // read before the scan: a run saved during the scan makes the next call rescan
-	if s.runs != nil && s.runsSeen == gen && time.Since(s.runsAt) < runIndexTTL {
-		return s.runs, nil
-	}
-	entries, err := os.ReadDir(filepath.Join(s.dir, "runs"))
-	if err != nil {
-		return nil, err
-	}
-	list := []RunSummary{}
-	for _, e := range entries {
-		id, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || !idRe.MatchString(id) {
-			continue
-		}
-		r, err := s.GetRun(id)
-		if err != nil {
-			return nil, err
-		}
-		sum := RunSummary{ID: r.ID, ProcessID: r.ProcessID, Status: r.Status, StartedAt: r.StartedAt}
-		for _, st := range r.Steps {
-			if !strings.Contains(st.NodeID, "/") { // a call step's duration already holds its nested steps
-				sum.DurationMs += st.DurationMs
-			}
-		}
-		list = append(list, sum)
-	}
-	s.runs, s.runsAt, s.runsSeen = list, time.Now(), gen
-	return list, nil
 }
 
 // loadMap reads a flat string map; a missing file is ErrNotFound, "null" is an empty map.
@@ -363,113 +406,431 @@ func loadMap(path string) (map[string]string, error) {
 	return m, nil
 }
 
-// dataFile returns the data file of process id, or ErrNotFound when the process does not exist.
-// Callers hold dataMu (logMu for logFile), so a deleted process cannot get its file back.
-func (s *Store) dataFile(id string) (string, error) {
-	path, err := s.file("processes", id)
-	if err != nil {
-		return "", err
+// notFound turns "no row" into ErrNotFound.
+func notFound(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
 	}
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return "", ErrNotFound
-	} else if err != nil {
-		return "", err
-	}
-	return filepath.Join(s.dir, "pdata", id+".json"), nil
+	return err
 }
 
-// loadData returns the data of process id; a process without a data file has empty data.
-func (s *Store) loadData(id string) (string, map[string]string, error) {
-	path, err := s.dataFile(id)
+// changed returns ErrNotFound when the statement of res changed no row.
+func changed(res sql.Result, err error) error {
 	if err != nil {
-		return "", nil, err
+		return err
 	}
-	m, err := loadMap(path)
-	if errors.Is(err, ErrNotFound) {
-		return path, map[string]string{}, nil
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
 	}
-	return path, m, err
+	return ErrNotFound
 }
 
+func (s *Store) GetProcess(id string) (Process, error) {
+	if !idRe.MatchString(id) {
+		return Process{}, ErrNotFound
+	}
+	p := Process{ID: id}
+	err := s.db.QueryRow(`SELECT name, xml, saved_by, current_version FROM processes WHERE id = ? AND deleted_at IS NULL`, id).
+		Scan(&p.Name, &p.XML, &p.SavedBy, &p.CurrentVersion)
+	if err != nil {
+		return Process{}, notFound(err)
+	}
+	return p, nil
+}
+
+// ListProcesses returns id and name of the live processes, sorted by name.
+func (s *Store) ListProcesses() ([]Process, error) {
+	rows, err := s.db.Query(`SELECT id, name FROM processes WHERE deleted_at IS NULL ORDER BY name, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []Process{}
+	for rows.Next() {
+		var p Process
+		if err := rows.Scan(&p.ID, &p.Name); err != nil {
+			return nil, err
+		}
+		list = append(list, p)
+	}
+	return list, rows.Err()
+}
+
+// nowUTC is the time stored in saved_at and deleted_at.
+func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
+
+// insertProcess stores the new process p and its version 1.
+func insertProcess(tx *sql.Tx, p Process) error {
+	_, err := tx.Exec(`INSERT INTO processes(id, name, xml, saved_by, current_version) VALUES(?, ?, ?, ?, 1)`,
+		p.ID, p.Name, p.XML, p.SavedBy)
+	if err == nil {
+		err = insertVersion(tx, p.ID, 1, p, "")
+	}
+	return err
+}
+
+func insertVersion(tx *sql.Tx, id string, v int, p Process, note string) error {
+	_, err := tx.Exec(`INSERT INTO process_versions(process_id, version, name, xml, saved_by, saved_at, note)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`, id, v, p.Name, p.XML, p.SavedBy, nowUTC(), note)
+	return err
+}
+
+func (s *Store) CreateProcess(name, xml, savedBy string) (Process, error) {
+	defer s.procGen.Add(1)
+	p := Process{ID: randHex(8), Name: name, XML: xml, SavedBy: savedBy, CurrentVersion: 1}
+	return p, inTx(s.db, func(tx *sql.Tx) error { return insertProcess(tx, p) })
+}
+
+// UpdateProcess stores p (name, xml, savedBy) as the next version, with note, and returns the process as
+// stored. A save of the same name and xml by the same user changes nothing and adds no version: the
+// editor's "Save and run" saves every time. Another user's save of the same content is a new version,
+// because scheduled runs run as the last saver.
+func (s *Store) UpdateProcess(p Process, note string) (Process, error) {
+	if !idRe.MatchString(p.ID) {
+		return Process{}, ErrNotFound
+	}
+	defer s.procGen.Add(1)
+	err := inTx(s.db, func(tx *sql.Tx) error {
+		var cur Process
+		err := tx.QueryRow(`SELECT name, xml, saved_by, current_version FROM processes WHERE id = ? AND deleted_at IS NULL`, p.ID).
+			Scan(&cur.Name, &cur.XML, &cur.SavedBy, &cur.CurrentVersion)
+		if err != nil {
+			return notFound(err)
+		}
+		if cur.Name == p.Name && cur.XML == p.XML && cur.SavedBy == p.SavedBy {
+			p.CurrentVersion = cur.CurrentVersion
+			return nil
+		}
+		p.CurrentVersion = cur.CurrentVersion + 1
+		if err := insertVersion(tx, p.ID, p.CurrentVersion, p, note); err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE processes SET name = ?, xml = ?, saved_by = ?, current_version = ? WHERE id = ?`,
+			p.Name, p.XML, p.SavedBy, p.CurrentVersion, p.ID)
+		return err
+	})
+	if err != nil {
+		return Process{}, err
+	}
+	return p, nil
+}
+
+// ListVersions returns the versions of a live process without their xml, newest first.
+// shortcut: returns every version (a few hundred bytes each); page it if a process gets thousands.
+func (s *Store) ListVersions(id string) ([]ProcessVersion, error) {
+	if err := processExists(s.db, id); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT version, name, saved_by, saved_at, note FROM process_versions
+		WHERE process_id = ? ORDER BY version DESC`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []ProcessVersion{}
+	for rows.Next() {
+		var v ProcessVersion
+		if err := rows.Scan(&v.Version, &v.Name, &v.SavedBy, &v.SavedAt, &v.Note); err != nil {
+			return nil, err
+		}
+		list = append(list, v)
+	}
+	return list, rows.Err()
+}
+
+// GetVersion returns version v of a live process, with its xml.
+func (s *Store) GetVersion(id string, v int) (ProcessVersion, error) {
+	pv := ProcessVersion{Version: v}
+	err := s.db.QueryRow(`SELECT v.name, v.xml, v.saved_by, v.saved_at, v.note FROM process_versions v
+		JOIN processes p ON p.id = v.process_id WHERE p.id = ? AND p.deleted_at IS NULL AND v.version = ?`, id, v).
+		Scan(&pv.Name, &pv.XML, &pv.SavedBy, &pv.SavedAt, &pv.Note)
+	if err != nil {
+		return ProcessVersion{}, notFound(err)
+	}
+	return pv, nil
+}
+
+// DeleteProcess soft-deletes the process: from then on it counts as not found (no run, schedule, data or
+// log access), but its versions, data and log files are kept until UndeleteProcess.
+func (s *Store) DeleteProcess(id string) error {
+	if !idRe.MatchString(id) {
+		return ErrNotFound
+	}
+	defer s.procGen.Add(1)
+	return changed(s.db.Exec(`UPDATE processes SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`, nowUTC(), id))
+}
+
+// UndeleteProcess makes a soft-deleted process live again, with its data and logs.
+func (s *Store) UndeleteProcess(id string) error {
+	if !idRe.MatchString(id) {
+		return ErrNotFound
+	}
+	defer s.procGen.Add(1)
+	return changed(s.db.Exec(`UPDATE processes SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL`, id))
+}
+
+// ListDeletedProcesses returns the soft-deleted processes, newest delete first.
+func (s *Store) ListDeletedProcesses() ([]DeletedProcess, error) {
+	rows, err := s.db.Query(`SELECT id, name, deleted_at FROM processes WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []DeletedProcess{}
+	for rows.Next() {
+		var p DeletedProcess
+		if err := rows.Scan(&p.ID, &p.Name, &p.DeletedAt); err != nil {
+			return nil, err
+		}
+		list = append(list, p)
+	}
+	return list, rows.Err()
+}
+
+// NewRunID sorts by time when compared as strings (fixed 19-digit nanoseconds until 2286).
+func NewRunID() string {
+	return fmt.Sprintf("%d-%s", time.Now().UnixNano(), randHex(4))
+}
+
+// runCols follows INSERT INTO runs or INSERT OR REPLACE INTO runs; runRow returns its values.
+const runCols = `(id, process_id, status, started_at, duration_ms, run) VALUES(?, ?, ?, ?, ?, ?)`
+
+// runRow returns the row of r: the columns RunIndex reads, and the whole run as JSON.
+func runRow(id string, r *Run) ([]any, error) {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	var ms int64
+	for _, st := range r.Steps {
+		if !strings.Contains(st.NodeID, "/") { // a call step's duration already holds its nested steps
+			ms += st.DurationMs
+		}
+	}
+	return []any{id, r.ProcessID, r.Status, r.StartedAt.Format(time.RFC3339Nano), ms, string(b)}, nil
+}
+
+func (s *Store) SaveRun(r *Run) error {
+	if !idRe.MatchString(r.ID) {
+		return ErrNotFound
+	}
+	row, err := runRow(r.ID, r)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR REPLACE INTO runs`+runCols, row...)
+	return err
+}
+
+func (s *Store) GetRun(id string) (*Run, error) {
+	var r Run
+	if !idRe.MatchString(id) {
+		return &r, ErrNotFound
+	}
+	var b []byte
+	if err := s.db.QueryRow(`SELECT run FROM runs WHERE id = ?`, id).Scan(&b); err != nil {
+		return &r, notFound(err)
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return &r, fmt.Errorf("run %s: %w", id, err)
+	}
+	return &r, nil
+}
+
+// ListRuns returns the newest maxRunsListed runs of one process, or with processID "" the newest
+// maxAllRunsListed runs of all processes, newest first.
+func (s *Store) ListRuns(processID string) ([]*Run, error) {
+	q, args := `SELECT run FROM runs ORDER BY id DESC LIMIT ?`, []any{maxAllRunsListed}
+	if processID != "" {
+		q, args = `SELECT run FROM runs WHERE process_id = ? ORDER BY id DESC LIMIT ?`, []any{processID, maxRunsListed}
+	}
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []*Run{}
+	for rows.Next() {
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			return nil, err
+		}
+		r := &Run{}
+		if err := json.Unmarshal(b, r); err != nil {
+			return nil, fmt.Errorf("run row: %w", err)
+		}
+		list = append(list, r)
+	}
+	return list, rows.Err()
+}
+
+// RunSummary is what the dashboard and the stats need of a run.
+type RunSummary struct {
+	ID         string    `json:"id"`
+	ProcessID  string    `json:"-"`
+	Status     string    `json:"status"`
+	StartedAt  time.Time `json:"startedAt"`
+	DurationMs int64     `json:"-"`
+}
+
+// RunIndex returns a summary of every run, in no particular order.
+// shortcut: reads the whole runs_summary index on every call (about 12 ms per 10k runs, and writes wait
+// that long); let SQL count per process and per day instead if the runs grow past ~100k.
+func (s *Store) RunIndex() ([]RunSummary, error) {
+	rows, err := s.db.Query(`SELECT id, process_id, status, started_at, duration_ms FROM runs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []RunSummary{}
+	for rows.Next() {
+		var r RunSummary
+		var at string
+		if err := rows.Scan(&r.ID, &r.ProcessID, &r.Status, &at, &r.DurationMs); err != nil {
+			return nil, err
+		}
+		if r.StartedAt, err = time.Parse(time.RFC3339Nano, at); err != nil {
+			return nil, fmt.Errorf("run %s: %w", r.ID, err)
+		}
+		list = append(list, r)
+	}
+	return list, rows.Err()
+}
+
+// processExists returns ErrNotFound when there is no live process id; q is the database or a transaction.
+func processExists(q interface {
+	QueryRow(string, ...any) *sql.Row
+}, id string) error {
+	if !idRe.MatchString(id) {
+		return ErrNotFound
+	}
+	var one int
+	return notFound(q.QueryRow(`SELECT 1 FROM processes WHERE id = ? AND deleted_at IS NULL`, id).Scan(&one))
+}
+
+// putData adds or replaces the keys of m in the data of process id.
+func putData(tx *sql.Tx, id string, m map[string]string) error {
+	for k, v := range m {
+		_, err := tx.Exec(`INSERT INTO process_data(process_id, key, value) VALUES(?, ?, ?)
+			ON CONFLICT(process_id, key) DO UPDATE SET value = excluded.value`, id, k, v)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LoadData returns the data of process id (empty when it has none), or ErrNotFound without the live process.
 func (s *Store) LoadData(id string) (map[string]string, error) {
-	s.dataMu.Lock()
-	defer s.dataMu.Unlock()
-	_, m, err := s.loadData(id)
-	return m, err
+	// One statement, so a concurrent delete gives all of the data or ErrNotFound: the LEFT JOIN returns
+	// one row with a NULL key for a process without data, and no row without the process.
+	rows, err := s.db.Query(`SELECT d.key, d.value FROM processes p
+		LEFT JOIN process_data d ON d.process_id = p.id WHERE p.id = ? AND p.deleted_at IS NULL`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var m map[string]string
+	for rows.Next() {
+		var k, v sql.NullString
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		if m == nil {
+			m = map[string]string{}
+		}
+		if k.Valid {
+			m[k.String] = v.String
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, ErrNotFound
+	}
+	return m, nil
 }
 
 func (s *Store) ReplaceData(id string, m map[string]string) error {
-	s.dataMu.Lock()
-	defer s.dataMu.Unlock()
-	path, err := s.dataFile(id)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, m)
+	return inTx(s.db, func(tx *sql.Tx) error {
+		if err := processExists(tx, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM process_data WHERE process_id = ?`, id); err != nil {
+			return err
+		}
+		return putData(tx, id, m)
+	})
 }
 
-// MergeData re-reads the data of process id under the lock, so concurrent runs keep each other's writes.
+// MergeData writes only the keys of kv, in one transaction, so concurrent runs keep each other's writes.
 func (s *Store) MergeData(id string, kv map[string]string) error {
-	s.dataMu.Lock()
-	defer s.dataMu.Unlock()
-	path, m, err := s.loadData(id)
-	if err != nil {
-		return err
-	}
-	maps.Copy(m, kv)
-	return writeFileAtomic(path, m)
+	return inTx(s.db, func(tx *sql.Tx) error {
+		if err := processExists(tx, id); err != nil {
+			return err
+		}
+		return putData(tx, id, kv)
+	})
 }
 
 func (s *Store) LoadUsers() ([]User, error) {
-	var u []User
-	err := readJSONFile(filepath.Join(s.dir, "users.json"), &u)
-	if errors.Is(err, ErrNotFound) {
-		return nil, nil
+	rows, err := s.db.Query(`SELECT username, hash, role FROM users ORDER BY username`)
+	if err != nil {
+		return nil, err
 	}
-	return u, err
+	defer rows.Close()
+	var list []User
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.Username, &u.Hash, &u.Role); err != nil {
+			return nil, err
+		}
+		list = append(list, u)
+	}
+	return list, rows.Err()
 }
 
+// SaveUsers replaces all users with u.
 func (s *Store) SaveUsers(u []User) error {
-	return writeFileAtomic(filepath.Join(s.dir, "users.json"), u)
-}
-
-func (s *Store) loadSecrets() (map[string]Secret, error) {
-	var m map[string]Secret
-	err := readJSONFile(filepath.Join(s.dir, "secrets.json"), &m)
-	if m == nil && (err == nil || errors.Is(err, ErrNotFound)) { // no file, or "null"
-		return map[string]Secret{}, nil
-	}
-	return m, err
+	return inTx(s.db, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM users`); err != nil {
+			return err
+		}
+		for _, u := range u {
+			if _, err := tx.Exec(`INSERT INTO users(username, hash, role) VALUES(?, ?, ?)`, u.Username, u.Hash, u.Role); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) LoadSecrets() (map[string]Secret, error) {
-	s.secMu.Lock()
-	defer s.secMu.Unlock()
-	return s.loadSecrets()
+	rows, err := s.db.Query(`SELECT name, value, host FROM secrets`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	m := map[string]Secret{}
+	for rows.Next() {
+		var name string
+		var sec Secret
+		if err := rows.Scan(&name, &sec.Value, &sec.Host); err != nil {
+			return nil, err
+		}
+		m[name] = sec
+	}
+	return m, rows.Err()
 }
 
 // PutSecret adds or replaces one secret; the name is validated by the API layer.
 func (s *Store) PutSecret(name string, sec Secret) error {
-	s.secMu.Lock()
-	defer s.secMu.Unlock()
-	m, err := s.loadSecrets()
-	if err != nil {
-		return err
-	}
-	m[name] = sec
-	return writeFileAtomic(filepath.Join(s.dir, "secrets.json"), m)
+	_, err := s.db.Exec(`INSERT INTO secrets(name, value, host) VALUES(?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET value = excluded.value, host = excluded.host`, name, sec.Value, sec.Host)
+	return err
 }
 
 func (s *Store) DeleteSecret(name string) error {
-	s.secMu.Lock()
-	defer s.secMu.Unlock()
-	m, err := s.loadSecrets()
-	if err != nil {
-		return err
-	}
-	if _, ok := m[name]; !ok {
-		return ErrNotFound
-	}
-	delete(m, name)
-	return writeFileAtomic(filepath.Join(s.dir, "secrets.json"), m)
+	return changed(s.db.Exec(`DELETE FROM secrets WHERE name = ?`, name))
 }

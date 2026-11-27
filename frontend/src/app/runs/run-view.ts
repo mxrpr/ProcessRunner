@@ -18,7 +18,11 @@ import { formatDuration, runDurationMs } from '../format';
       </div>
       <p class="muted">
         Started by {{ r.startedBy || 'unknown' }} · {{ duration(runMs(r)) }} ·
-        <a [routerLink]="['/processes', r.processId]">Process</a> ·
+        <a [routerLink]="['/processes', r.processId]">Process</a>
+        @if (r.version) {
+          version {{ r.version }}
+        }
+        ·
         <a [routerLink]="['/processes', r.processId, 'runs']">All runs</a>
       </p>
       @if (r.error) {

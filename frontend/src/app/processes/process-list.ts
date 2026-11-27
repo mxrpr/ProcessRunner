@@ -1,7 +1,7 @@
 import { DatePipe } from '@angular/common';
 import { Component, inject, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
-import { Api, errorText, ProcessSummary } from '../api';
+import { Api, DeletedProcess, errorText, ProcessSummary } from '../api';
 
 @Component({
   selector: 'app-process-list',
@@ -64,11 +64,38 @@ import { Api, errorText, ProcessSummary } from '../api';
         </tbody>
       </table>
     </div>
+    @if (deleted().length) {
+      <section class="card">
+        <h2>Deleted processes</h2>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Deleted</th>
+              <th><span class="sr-only">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (p of deleted(); track p.id) {
+              <tr>
+                <td>{{ p.name }}</td>
+                <td class="muted">{{ p.deletedAt | date: 'medium' }}</td>
+                <td class="actions">
+                  <button class="btn btn-secondary btn-sm" (click)="undelete(p)">Undelete</button>
+                </td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </section>
+    }
   `,
 })
 export class ProcessList implements OnInit {
   protected api = inject(Api);
   processes = signal<ProcessSummary[]>([]);
+  /** Soft-deleted processes; admins only. */
+  deleted = signal<DeletedProcess[]>([]);
   error = signal('');
 
   ngOnInit() {
@@ -78,6 +105,19 @@ export class ProcessList implements OnInit {
   load() {
     this.api.processes().subscribe({
       next: (p) => this.processes.set(p),
+      error: (e) => this.error.set(errorText(e)),
+    });
+    if (this.api.isAdmin()) {
+      this.api.deletedProcesses().subscribe({
+        next: (d) => this.deleted.set(d),
+        error: (e) => this.error.set('Could not load the deleted processes: ' + errorText(e)),
+      });
+    }
+  }
+
+  undelete(p: DeletedProcess) {
+    this.api.undeleteProcess(p.id).subscribe({
+      next: () => this.load(),
       error: (e) => this.error.set(errorText(e)),
     });
   }
