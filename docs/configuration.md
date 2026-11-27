@@ -7,6 +7,7 @@
 - [Email: sending (SMTP)](#email-sending-smtp)
 - [Email: receiving (IMAP)](#email-receiving-imap)
 - [AI](#ai)
+- [HTTP requests](#http-requests)
 - [Logging](#logging)
 
 Most configuration is per process, in the editor's **Process settings**. To see them, click the empty canvas so
@@ -37,6 +38,7 @@ Admin only. Open **Secrets** in the sidebar and add an entry with these fields:
 - **Host:** where the secret may be sent:
   - SMTP and IMAP: `host:port`, for example `smtp.gmail.com:587` or `imap.gmail.com:993`.
   - AI: the exact base URL, for example `https://api.anthropic.com`.
+  - HTTP requests: `scheme://host[:port]` of the request URL, see [HTTP requests](#http-requests).
 
   The engine refuses to send the secret anywhere else. Editors can change process settings, so this binding
   keeps them from sending an admin's password to their own server.
@@ -91,6 +93,39 @@ Used by `ai_prompt` steps. In **Process settings → AI**:
 On the `ai_prompt` element, set the inputs `system` (optional) and `prompt`. `${key}` works in both. Then map the outputs:
 `reply` is the answer text, `kv:<name>` picks a `name=value` line from the reply, and `kv:*` saves every such line.
 Asking the model to answer with lines like `sentiment=positive` lets a following `if` branch on the answer.
+
+## HTTP requests
+
+Used by `http_request` steps. Requests without credentials need no configuration: set the `url` input (and
+`method`, `headers`, `body` if needed) on the element, and map the outputs.
+
+For an API that needs a key, an admin stores the key on the **Secrets** page with the host set to the
+request URL's **origin**: `scheme://host[:port]` in lower case, the port only when the URL has one, no path
+and no trailing `/`. Examples:
+
+| Request URL | Secret host |
+|---|---|
+| `https://api.github.com/repos/golang/go` | `https://api.github.com` |
+| `http://localhost:11434/api/generate` | `http://localhost:11434` |
+| `https://api.example.com:8443/v2/items` | `https://api.example.com:8443` |
+
+`https://api.example.com:443/...` is bound to `https://api.example.com:443`, not to `https://api.example.com`: the
+match is exact, like the AI base URL. A secret bound to an AI base URL without a path (`https://api.anthropic.com`)
+also works for HTTP requests to that host.
+
+On the element, pick the secret in **Auth secret** and set how it is sent:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| Auth header (`authHeader`) | `Authorization` | the request header that carries the key, e.g. `X-Api-Key` |
+| Auth value prefix (`authPrefix`) | `Bearer ` for `Authorization`, none for another header | written before the key, e.g. `token ` |
+
+The step fails, and sends nothing, when the URL's origin is not the secret's host. With an auth secret, a
+redirect to another origin (another host, port or scheme) is not followed and fails the step. The key never
+appears in the run log, the process log, errors or data; a response that echoes it shows `[secret]`.
+
+Editors can send requests to any URL the server can reach, including services on the server's own network
+(like the AI base URL). Run the server where that is acceptable.
 
 ## Logging
 

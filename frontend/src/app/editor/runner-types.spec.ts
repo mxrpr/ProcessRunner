@@ -14,6 +14,11 @@ describe('runnerTypeOf', () => {
     expect(runnerTypeOf(bo('bpmn:CallActivity'))?.type).toBe('call_process');
     expect(runnerTypeOf(bo('bpmn:ReceiveTask'))?.type).toBe('receive_mail');
     expect(runnerTypeOf(bo('bpmn:ServiceTask', { 'runner:kind': 'ai' }))?.type).toBe('ai_prompt');
+    const service = (kind: string) => runnerTypeOf(bo('bpmn:ServiceTask', { 'runner:kind': kind }));
+    expect(service('http')?.type).toBe('http_request');
+    expect(service('set')?.type).toBe('set_data');
+    expect(service('transform')?.type).toBe('transform');
+    expect(service('wait')?.type).toBe('wait');
   });
 
   it('tells if and else gateways apart by runner:kind', () => {

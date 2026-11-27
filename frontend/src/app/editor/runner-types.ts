@@ -1,4 +1,4 @@
-// Mapping between our 9 element types and BPMN elements (see README "Elements").
+// Mapping between our 13 element types and BPMN elements (see README "Elements").
 export type RunnerType =
   | 'start'
   | 'stop'
@@ -8,7 +8,11 @@ export type RunnerType =
   | 'run_bash_ps'
   | 'call_process'
   | 'receive_mail'
-  | 'ai_prompt';
+  | 'ai_prompt'
+  | 'http_request'
+  | 'set_data'
+  | 'transform'
+  | 'wait';
 
 /** One input parameter of an element type. */
 export interface InputDef {
@@ -23,7 +27,7 @@ export interface InputDef {
 export interface RunnerTypeDef {
   type: RunnerType;
   bpmnType: string;
-  kind?: 'if' | 'else' | 'ai';
+  kind?: 'if' | 'else' | 'ai' | 'http' | 'set' | 'transform' | 'wait';
   icon: string;
   title: string;
   /** Settings that are not data, edited as runner:* attributes. */
@@ -37,6 +41,10 @@ export interface RunnerTypeDef {
   extraOutputs?: boolean;
   /** kv:<name> and kv:* outputs from the key=value lines of the output text. */
   kv?: boolean;
+  /** User-named outputs <prefix><name> picked from the result: http_request's json: and header:. */
+  outputPrefixes?: string[];
+  /** Each input is written to the data key of its name, in order, with the extra source calc; no outputs. */
+  assign?: boolean;
 }
 
 const CONDITION: InputDef = {
@@ -144,6 +152,57 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     ],
     outputs: ['reply'],
     kv: true,
+  },
+  {
+    type: 'http_request',
+    bpmnType: 'bpmn:ServiceTask',
+    kind: 'http',
+    icon: 'bpmn-icon-service',
+    title: 'HTTP request',
+    fields: ['timeoutSec', 'authSecret', 'authHeader', 'authPrefix'],
+    inputs: [
+      { name: 'url', label: 'URL' },
+      { name: 'method', label: 'Method (default GET)' },
+      { name: 'headers', label: 'Headers (one Name: value per line)', rows: 3 },
+      { name: 'body', label: 'Body', rows: 5 },
+    ],
+    outputs: ['status', 'body'],
+    outputPrefixes: ['json:', 'header:'],
+  },
+  {
+    type: 'set_data',
+    bpmnType: 'bpmn:ServiceTask',
+    kind: 'set',
+    icon: 'bpmn-icon-data-object',
+    title: 'Set data (values and calculations)',
+    fields: [],
+    inputs: [],
+    outputs: [],
+    extraInputs: true,
+    assign: true,
+  },
+  {
+    type: 'transform',
+    bpmnType: 'bpmn:ServiceTask',
+    kind: 'transform',
+    icon: 'bpmn-icon-screw-wrench',
+    title: 'Transform text (JSON, regex, split...)',
+    fields: ['op', 'arg', 'arg2'],
+    inputs: [{ name: 'value', label: 'Value' }],
+    outputs: ['result'],
+  },
+  {
+    type: 'wait',
+    bpmnType: 'bpmn:ServiceTask',
+    kind: 'wait',
+    icon: 'bpmn-icon-intermediate-event-catch-timer',
+    title: 'Wait (seconds or until a time)',
+    fields: [],
+    inputs: [
+      { name: 'seconds', label: 'Seconds (max 3600; set this or Until)' },
+      { name: 'until', label: 'Until HH:MM (server time, next occurrence, max 1 h away)' },
+    ],
+    outputs: ['waitedSec'],
   },
 ];
 

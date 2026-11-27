@@ -17,6 +17,11 @@ type ioSpec struct {
 	extraIn  bool // user-named inputs: env vars of a script, callee data keys of a call
 	extraOut bool // user-named outputs: callee data keys of a call
 	kv       bool // kv:<name> and kv:* outputs from the key=value lines of the output text
+	// outPrefixes are user-named outputs <prefix><name> picked from the result (http_request's json: and header:).
+	outPrefixes []string
+	// assign: each input is written to the data key of its name, in order (later inputs see the earlier
+	// values), with the extra source calc. No mapped outputs.
+	assign bool
 }
 
 var ioSpecs = map[string]ioSpec{
@@ -27,6 +32,11 @@ var ioSpecs = map[string]ioSpec{
 	"receive_mail": {in: []string{"from", "subject"}, out: []string{"from", "subject", "body", "date"}},
 	"ai_prompt":    {in: []string{"system", "prompt"}, out: []string{"reply"}, kv: true},
 	"call_process": {extraIn: true, extraOut: true},
+	"http_request": {in: []string{"url", "method", "headers", "body"}, out: []string{"status", "body"},
+		outPrefixes: []string{"json:", "header:"}},
+	"set_data":  {extraIn: true, assign: true},
+	"transform": {in: []string{"value"}, out: []string{"result"}},
+	"wait":      {in: []string{"seconds", "until"}, out: []string{"waitedSec"}},
 }
 
 // setIO sets n's parameter mapping from its runner:io elements, or converts the old attributes when it
@@ -117,6 +127,12 @@ func checkIO(n *Node) error {
 			return fmt.Errorf("input %s must be text, not a data key", in.Name)
 		case in.Source == "data" && !keyRe.MatchString(in.Value):
 			return fmt.Errorf("input %s: data key %q must be 1-64 characters of A-Z a-z 0-9 _ . -", in.Name, in.Value)
+		case in.Source == "calc" && sp.assign:
+			if _, err := parseCalc(in.Value); err != nil {
+				return fmt.Errorf("input %s: %w", in.Name, err)
+			}
+		case in.Source != "data" && sp.assign:
+			return fmt.Errorf("input %s: source must be data, text or calc, not %q", in.Name, in.Source)
 		case in.Source != "data":
 			return fmt.Errorf("input %s: source must be data or text, not %q", in.Name, in.Source)
 		}
@@ -125,6 +141,10 @@ func checkIO(n *Node) error {
 	seen, keys := map[string]bool{}, map[string]bool{}
 	for _, o := range n.Outputs {
 		kvName, isKV := strings.CutPrefix(o.Name, "kv:")
+		prefixed := slices.ContainsFunc(sp.outPrefixes, func(p string) bool {
+			rest, ok := strings.CutPrefix(o.Name, p)
+			return ok && keyRe.MatchString(rest)
+		})
 		switch {
 		// A call may copy one callee key to several caller keys (old runner:outputs allowed it).
 		case seen[o.Name] && n.Type != "call_process":
@@ -134,7 +154,7 @@ func checkIO(n *Node) error {
 				return fmt.Errorf("output kv:* can only be saved to *, not to %q", o.Key)
 			}
 		case slices.Contains(sp.out, o.Name), isKV && sp.kv && keyRe.MatchString(kvName),
-			!isKV && sp.extraOut && keyRe.MatchString(o.Name):
+			!isKV && sp.extraOut && keyRe.MatchString(o.Name), prefixed:
 			if o.Key != "" && !keyRe.MatchString(o.Key) {
 				return fmt.Errorf("output %s: data key %q must be 1-64 characters of A-Z a-z 0-9 _ . -", o.Name, o.Key)
 			}
@@ -151,9 +171,14 @@ func checkIO(n *Node) error {
 }
 
 // resolveInputs returns the value of each input of n: a data value of vars (owner names the process
-// that holds them, for the error), or the text with ${key} expanded (the raw input as written).
+// that holds them, for the error), the text with ${key} expanded (the raw input as written), or a calc
+// result. For an assign type (set_data) each input sees the values of the inputs before it.
 func resolveInputs(n *Node, vars map[string]string, owner string) (map[string]string, error) {
-	raw := ioSpecs[n.Type].raw
+	sp := ioSpecs[n.Type]
+	raw := sp.raw
+	if sp.assign {
+		vars = maps.Clone(vars)
+	}
 	m := map[string]string{}
 	for _, in := range n.Inputs {
 		switch {
@@ -165,12 +190,21 @@ func resolveInputs(n *Node, vars map[string]string, owner string) (map[string]st
 			m[in.Name] = v
 		case in.Name == raw:
 			m[in.Name] = in.Value
+		case in.Source == "calc":
+			v, err := calc(in.Value, vars)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", in.Name, err)
+			}
+			m[in.Name] = v
 		default:
 			v, err := expand(in.Value, vars)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", in.Name, err)
 			}
 			m[in.Name] = v
+		}
+		if sp.assign {
+			vars[in.Name] = m[in.Name]
 		}
 	}
 	return m, nil

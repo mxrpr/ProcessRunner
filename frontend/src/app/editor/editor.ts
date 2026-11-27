@@ -31,6 +31,27 @@ const LABELS: Record<string, string> = {
   timeoutSec: 'Timeout (seconds)',
   process: 'Process to call',
   pollSec: 'Poll every (seconds, min 2)',
+  authSecret: 'Auth secret (optional)',
+  authHeader: 'Auth header',
+  authPrefix: 'Auth value prefix',
+  op: 'Operation',
+};
+
+const PLACEHOLDERS: Record<string, string> = {
+  authHeader: 'Authorization',
+  authPrefix: '"Bearer " for Authorization, else none',
+};
+
+/** Transform ops with the labels of the args they use (README "Elements"). */
+const TRANSFORM_ARGS: Record<string, string[]> = {
+  trim: [],
+  upper: [],
+  lower: [],
+  length: [],
+  json: ['Path (e.g. items.0.id)'],
+  regex: ['Pattern (result: first group, or the whole match)'],
+  split: ['Separator', 'Index (0 = first part)'],
+  replace: ['Find', 'Replace with (empty = remove)'],
 };
 
 interface SettingField {
@@ -165,57 +186,81 @@ interface Selection extends Target {
         } @else if (selected(); as sel) {
           <h3>{{ sel.def.title }}</h3>
           @for (f of sel.def.fields; track f) {
-            <label>
-              {{ labels[f] }}
-              @switch (f) {
-                @case ('shell') {
-                  <select
-                    [value]="value(sel, f)"
-                    (change)="update(sel, f, $event)"
-                    [disabled]="!api.canEdit()"
-                  >
-                    <option value="" disabled>(not set)</option>
-                    <option value="bash">bash</option>
-                    <option value="pwsh">pwsh</option>
-                  </select>
+            @if (fieldLabel(sel, f); as label) {
+              <label>
+                {{ label }}
+                @switch (f) {
+                  @case ('shell') {
+                    <select
+                      [value]="value(sel, f)"
+                      (change)="update(sel, f, $event)"
+                      [disabled]="!api.canEdit()"
+                    >
+                      <option value="" disabled>(not set)</option>
+                      <option value="bash">bash</option>
+                      <option value="pwsh">pwsh</option>
+                    </select>
+                  }
+                  @case ('pollSec') {
+                    <input
+                      type="number"
+                      min="2"
+                      [value]="value(sel, f)"
+                      (change)="update(sel, f, $event)"
+                      [disabled]="!api.canEdit()"
+                    />
+                  }
+                  @case ('process') {
+                    <select (change)="chooseProcess(sel, $event)" [disabled]="!api.canEdit()">
+                      <option value="" [selected]="!value(sel, f)" disabled>(not set)</option>
+                      @for (p of processes(); track p.id) {
+                        <option [value]="p.id" [selected]="p.id === value(sel, f)">
+                          {{ p.name }}
+                        </option>
+                      }
+                    </select>
+                  }
+                  @case ('timeoutSec') {
+                    <input
+                      type="number"
+                      min="1"
+                      [value]="value(sel, f)"
+                      (change)="update(sel, f, $event)"
+                      [disabled]="!api.canEdit()"
+                    />
+                  }
+                  @case ('op') {
+                    <select (change)="update(sel, f, $event)" [disabled]="!api.canEdit()">
+                      <option value="" [selected]="!value(sel, f)" disabled>(not set)</option>
+                      @for (o of transformOps; track o) {
+                        <option [value]="o" [selected]="o === value(sel, f)">{{ o }}</option>
+                      }
+                    </select>
+                  }
+                  @case ('authSecret') {
+                    <select (change)="update(sel, f, $event)" [disabled]="!api.canEdit()">
+                      <option value="" [selected]="!value(sel, f)">(none)</option>
+                      @if (unknownSecret(sel, f); as name) {
+                        <option [value]="name" selected>{{ name }}</option>
+                      }
+                      @for (s of secrets(); track s.name) {
+                        <option [value]="s.name" [selected]="s.name === value(sel, f)">
+                          {{ s.name }} ({{ s.host }})
+                        </option>
+                      }
+                    </select>
+                  }
+                  @default {
+                    <input
+                      [placeholder]="placeholders[f] ?? ''"
+                      [value]="value(sel, f)"
+                      (change)="update(sel, f, $event)"
+                      [disabled]="!api.canEdit()"
+                    />
+                  }
                 }
-                @case ('pollSec') {
-                  <input
-                    type="number"
-                    min="2"
-                    [value]="value(sel, f)"
-                    (change)="update(sel, f, $event)"
-                    [disabled]="!api.canEdit()"
-                  />
-                }
-                @case ('process') {
-                  <select (change)="chooseProcess(sel, $event)" [disabled]="!api.canEdit()">
-                    <option value="" [selected]="!value(sel, f)" disabled>(not set)</option>
-                    @for (p of processes(); track p.id) {
-                      <option [value]="p.id" [selected]="p.id === value(sel, f)">
-                        {{ p.name }}
-                      </option>
-                    }
-                  </select>
-                }
-                @case ('timeoutSec') {
-                  <input
-                    type="number"
-                    min="1"
-                    [value]="value(sel, f)"
-                    (change)="update(sel, f, $event)"
-                    [disabled]="!api.canEdit()"
-                  />
-                }
-                @default {
-                  <input
-                    [value]="value(sel, f)"
-                    (change)="update(sel, f, $event)"
-                    [disabled]="!api.canEdit()"
-                  />
-                }
-              }
-            </label>
+              </label>
+            }
           }
           @if (hasParams(sel.def)) {
             <app-io-panel
@@ -298,7 +343,8 @@ export class Editor implements AfterViewInit, OnDestroy {
   private modeler?: Modeler;
   private savedId = '';
 
-  protected labels = LABELS;
+  protected placeholders = PLACEHOLDERS;
+  protected transformOps = Object.keys(TRANSFORM_ARGS);
   protected hasParams = hasParams;
   protected settings = SETTINGS;
   name = signal('');
@@ -403,6 +449,12 @@ export class Editor implements AfterViewInit, OnDestroy {
     return fields.some((f) => this.value(sel, f.name) !== '');
   }
 
+  /** The label of an element setting; '' hides it (a transform arg its op does not use). */
+  protected fieldLabel(sel: Selection, field: string): string {
+    if (sel.def.type !== 'transform' || (field !== 'arg' && field !== 'arg2')) return LABELS[field];
+    return TRANSFORM_ARGS[this.value(sel, 'op')]?.[field === 'arg' ? 0 : 1] ?? '';
+  }
+
   protected value(sel: Target, field: string): string {
     return sel.element.businessObject.get('runner:' + field) ?? '';
   }
@@ -418,7 +470,9 @@ export class Editor implements AfterViewInit, OnDestroy {
   }
 
   protected update(sel: Target, field: string, event: Event) {
-    const value = (event.target as HTMLInputElement).value.trim();
+    const raw = (event.target as HTMLInputElement).value;
+    // A prefix such as "token " keeps its trailing space.
+    const value = field === 'authPrefix' ? raw : raw.trim();
     // An empty field removes the attribute instead of writing runner:x="".
     this.modeler!.get<{ updateProperties(el: Element, props: object): void }>(
       'modeling',

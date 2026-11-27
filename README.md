@@ -5,7 +5,7 @@ Draw a process in the browser with BPMN shapes, and the server runs it step by s
 - [General overview](#general-overview)
 - [Installation from source](#installation-from-source)
 - [Installation from Docker](#installation-from-docker)
-- [How to configure](#how-to-configure): server, sending email (SMTP), receiving email (IMAP), AI, logging
+- [How to configure](#how-to-configure): server, sending email (SMTP), receiving email (IMAP), AI, HTTP requests, logging
 - [Examples](#examples)
 - [How to add new elements to the UI](#how-to-add-new-elements-to-the-ui)
 - [Reference](#reference)
@@ -28,6 +28,10 @@ element in the editor.
 | receive_mail | wait for a matching unread email in an IMAP inbox |
 | ai_prompt | send a prompt to Claude or to any OpenAI-compatible model (OpenAI, Ollama, LM Studio, vLLM...) |
 | call_process | run another process, passing data in and copying results back |
+| http_request | call an HTTP API; map the status, the body, response headers and JSON values to data |
+| set_data | set data values from text, other data values or calculations such as `${price} * ${qty}` |
+| transform | change a value: pick from JSON, regex, split, replace, upper/lower case, trim, length |
+| wait | pause for a number of seconds or until a time of day (at most 1 hour) |
 
 What else is included:
 
@@ -112,6 +116,7 @@ The full guide is in [docs/configuration.md](docs/configuration.md):
 - [Email: sending (SMTP)](docs/configuration.md#email-sending-smtp): settings for `send_mail`
 - [Email: receiving (IMAP)](docs/configuration.md#email-receiving-imap): settings for `receive_mail`
 - [AI](docs/configuration.md#ai): Claude, OpenAI and local models (Ollama, LM Studio) for `ai_prompt`
+- [HTTP requests](docs/configuration.md#http-requests): API keys for `http_request`, bound to the URL's origin
 - [Logging](docs/configuration.md#logging): server log and per-process logs
 
 ## Examples
@@ -135,55 +140,19 @@ python3 scripts/seed.py http://127.0.0.1:8080 admin '<password>'
 | 07 Mail notify | `send_mail` with `${}` in subject and body | configure SMTP and the `to` input first |
 | 08 Wait for mail | `receive_mail` waiting for subject "approve", 60 s | configure IMAP first |
 | 09 Always fails | what an error looks like in the run log and process log | fails: unknown variable `${missing}` |
+| 10 HTTP: fetch JSON | `http_request` GET with `status` and `json:` outputs | `http_status=200`, `repo=golang/go`, the star count in `stars` (needs internet access) |
+| 11 HTTP: ask local Ollama | `http_request` POST with a JSON body and a header | the answer in `answer` (needs Ollama with `qwen2.5-coder:7b`) |
+| 12 Set data: calculator | `set_data` with text and `calc` rows, each row seeing the ones before | `total=59.97`, `vat=16.1919`, `gross=76.1619`, `summary=3 items: 76.1619 incl. VAT` |
+| 13 Transform: parse text | a chain of `transform` steps: trim, regex, split, replace, upper, length, json | `id=4711`, `name=Alice`, `name_upper=ALICE`, `line_length=46`, `role=dev` |
+| 14 Wait: 5 second pause | `wait` between two `set_data` steps | `started=yes`, `waited=5`, `finished=yes` after 5 s |
 
-Examples 01–05 and 09 contain script steps, so only an admin can run them. To experiment, change the data on the
+Examples 01–05 and 09 contain script steps, so only an admin can run them; 10–14 can be run by editors. To experiment, change the data on the
 editor's **Data** tab, for example `score=95` in 03 or `threshold=50` in 02, then run again.
 
 ## How to add new elements to the UI
 
-If the behaviour you need can be built from existing elements, you don't need code: draw it as a process and use it from
-other processes with **call_process**. Its inputs and outputs work like parameters and return values.
-
-A genuinely new element (a new protocol, an API, an operation) needs code on both sides. The simplest way is a
-`bpmn:ServiceTask` with its own `runner:kind`, the same way `ai_prompt` (`kind="ai"`) is built, so no free BPMN element
-type is needed. The example below adds an element of kind `http`.
-
-**Backend** (`backend/`):
-
-1. `bpmn.go`: `parseBPMN` turns `serviceTask` into a type by its `runner:kind`. Map the new kind to a type name, for example
-   `kind="http"` → `http_request`. In `checkNode`, add a `case` for save checks: required settings, number limits
-   with `checkInt`, and `wantOut(n, 1)` for exactly one outgoing flow.
-2. `io.go`: add the element's parameters to `ioSpecs`: input names (`in`), output names (`out`), and the
-   flags `extraIn`/`extraOut` (user-named parameters) and `kv` (`key=value` outputs). Validation, conversion and
-   the input/output mapping then work automatically.
-3. `engine.go`: in the step switch of `execNode`, add a `case` that calls your step function. It receives the
-   resolved inputs (`in`) and returns `results`, a map from output name to value, and an error. `mapOutputs` writes the
-   mapped ones to data, and the run log, process log, secret scrubbing and step limit apply automatically.
-4. `<element>.go` and `<element>_test.go`: the behaviour and its tests (see `ai.go`/`ai_test.go` and
-   `receive.go`). Respect `ctx` for cancellation and timeouts, cap the sizes of what you read, and take
-   credentials only from secrets through `r.secret(name, host)` so that the host binding applies.
-
-**Frontend** (`frontend/src/`):
-
-5. `app/editor/runner-types.ts`: add one entry to `RUNNER_TYPES` with `type`, `bpmnType` (`bpmn:ServiceTask`),
-   `kind`, `icon` (a `bpmn-icon-*` class from bpmn-font), `title`, `fields` (non-data settings), `inputs`,
-   `outputs` and the flags. They must be the same as `ioSpecs`. The palette, the context pad and the Inputs/Outputs cards
-   are built from this list.
-6. `assets/runner-moddle.json`: declare any new `runner:*` setting attribute, unless its name clashes with a
-   built-in BPMN property (as `script` and `from` do). Leave clashing names undeclared; they still round-trip.
-7. `app/editor/editor.ts`: give the new settings a label, and a special input such as a select or textarea if they need one.
-
-**Then:**
-
-8. Add a row to the tables in this README, and an example process to `scripts/seed.py`.
-9. Run `./run_tests.sh` and restart the server. Reload the browser, because an open old UI does not know the new element.
-
-Security rules for new elements:
-
-- Anything that runs commands on the machine must stay admin-only, the way `run_bash_ps` is checked in `main.go`
-  (`reachesScript`) and in the engine.
-- Network credentials go in the secrets store.
-- Never put data values into shell command text; pass them as environment variables.
+See [docs/adding-elements.md](docs/adding-elements.md). It covers when no code is needed (`call_process`),
+the backend and frontend steps for a new element, and the security rules.
 
 ## Reference
 
@@ -193,7 +162,8 @@ Security rules for new elements:
 - `editor`: edit processes and their data, run processes without a `run_bash_ps` step (also none in a called process).
 - `admin`: everything, including saving and running processes with `run_bash_ps`, and managing users and secrets.
 
-`send_mail`, `receive_mail` and `ai_prompt` have no role restriction beyond `editor`.
+`send_mail`, `receive_mail`, `ai_prompt`, `http_request`, `set_data`, `transform` and `wait` have no role
+restriction beyond `editor`.
 
 ### Data
 
@@ -220,6 +190,10 @@ What an element reads from and writes to the process data is its parameter mappi
 | call_process | `bpmn:CallActivity` | `runner:process` (id of an existing process; it may call itself) |
 | receive_mail | `bpmn:ReceiveTask` | `runner:timeoutSec` (default 300, max 3600), `runner:pollSec` (default 10, min 2) |
 | ai_prompt | `bpmn:ServiceTask runner:kind="ai"` | `runner:timeoutSec` (default 120, max 3600) |
+| http_request | `bpmn:ServiceTask runner:kind="http"` | `runner:timeoutSec` (default 30, max 300), `runner:authSecret` (optional secret), `runner:authHeader` (default `Authorization`), `runner:authPrefix` (default `Bearer ` for `Authorization`, none for another header) |
+| set_data | `bpmn:ServiceTask runner:kind="set"` | |
+| transform | `bpmn:ServiceTask runner:kind="transform"` | `runner:op` (required: `json`, `regex`, `split`, `replace`, `upper`, `lower`, `trim`, `length`), `runner:arg`, `runner:arg2` |
+| wait | `bpmn:ServiceTask runner:kind="wait"` | |
 
 - Conditions: `<operand> <op> <operand>`, op one of `== != < > <= >= contains` (with spaces around it).
   `${key}` in an operand is a data value; an unknown key fails the run.
@@ -240,6 +214,33 @@ What an element reads from and writes to the process data is its parameter mappi
   part (or the raw mail when there is none; first 64 KiB), `date` RFC 3339 in UTC.
   No match before `timeoutSec` fails the step. Only UTF-8 and US-ASCII bodies are decoded.
 - `ai_prompt`'s `reply` is the first 64 KiB of the model's answer.
+- `http_request` sends `method` (default `GET`; `GET POST PUT PATCH DELETE HEAD`, any case) to `url` (http or
+  https) with `headers` (one `Name: value` per line) and `body`. A non-2xx status is a result, not an error:
+  map `status` and branch on it. A network error or the timeout fails the step. Up to 1 MiB of the response is
+  read; `body` keeps the first 64 KiB. `json:<path>` picks a value from the response JSON: keys and array
+  indexes separated by dots (`items.0.id`; each part 1-64 characters of `A-Z a-z 0-9 _ . -`, so keys with
+  other characters or dots cannot be picked). A string comes back as it is, anything else as compact JSON.
+  `header:<Name>` is a response header (several values joined with `, `). A `json:` or `header:` output that is
+  not in the response (or a body that is not JSON) is not written, so check `status` first. Redirects are
+  followed (at most 10), but with `authSecret` only within the same origin. The secret is bound to the URL's
+  origin, see [HTTP requests](docs/configuration.md#http-requests). Editors may use it.
+- `set_data` writes each input to the data key of its name, in order, so a row sees the values of the rows
+  above it. Besides `data` and `text`, its inputs have the source `calc`: an expression of numbers and
+  `${key}` values with `+ - * / %`, parentheses and unary minus (`(${a} + 2) * -${b}`). A value that is not a
+  number, an unknown key, division (or `%`) by zero and a result too large fail the step; nothing is written
+  then. Results have up to 10 decimal places and no trailing zeros (`60`, `59.97`, `0.3333333333`). The syntax
+  is checked on save.
+- `transform` applies `op` to the input `value` and returns `result`. `arg` and `arg2` are used as written (no
+  `${key}`). `json`: `arg` is a path, as for `http_request`; `regex`: `arg` is a Go (RE2) pattern, the result is
+  the first capture group, or the whole match without groups; `split`: on `arg`, the part at index `arg2`
+  (0 = first); `replace`: every `arg` with `arg2` (empty = remove); `upper`, `lower`, `trim` (white space at
+  both ends); `length` (in characters). No match, a missing JSON key and an index out of range fail the step.
+  Checked on save: `op` is known, `json`, `regex`, `split` and `replace` have an `arg`, the pattern compiles,
+  `arg2` of `split` is a whole number from 0.
+- `wait` waits `seconds` (a whole number from 0 to 3600) or `until` a time `HH:MM` in the server's local time:
+  the next time the clock shows it, later than now (rounded up to whole seconds), at most 3600 s away. Exactly
+  one of the two is set. Longer waits fail the step; a run that is stopped (the client goes away) ends the wait.
+  `waitedSec` is the number of seconds waited.
 - A run stops at the first error (status `failed`) or after 1000 steps, nested steps included.
 
 ### Parameters
@@ -254,6 +255,10 @@ Each element has inputs and outputs, mapped per element in the editor's Inputs a
 | receive_mail | `from`, `subject` (filters) | `from`, `subject`, `body`, `date` |
 | ai_prompt | `system`, `prompt` (required) | `reply`, `kv:<name>`, `kv:*` |
 | call_process | user-named: callee data keys | user-named: callee data keys, each copied to a caller key |
+| http_request | `url` (required), `method`, `headers`, `body` | `status`, `body`, `json:<path>`, `header:<Name>` |
+| set_data | user-named: each one a data key to set, source `data`, `text` or `calc` | none: each input is written to the data key of its name |
+| transform | `value` (required) | `result` |
+| wait | `seconds` or `until` (exactly one) | `waitedSec` |
 
 - An input comes from a data key (`source="data"`; a missing key fails the step) or is a text
   (`source="text"`) in which `${key}` is replaced by a data value. The script and the condition are text only and
@@ -265,6 +270,7 @@ Each element has inputs and outputs, mapped per element in the editor's Inputs a
 - Checked on save: the names are parameters of the element (user-named ones and data keys: 1-64 characters of
   `A-Z a-z 0-9 _ . -`), each input and output once (a call may copy one callee key to several caller keys),
   no data key is the target of two outputs, `kv:*` is saved only to `*`, and the required inputs are set.
+  A text without `${key}` in `url`, `method`, `seconds` and `until` is checked on save too.
 - Step log: `inputs` are the resolved input values (plus `shell` for scripts, `provider` and `model` for AI),
   `outputs` the values written, by data key (plus, as before, `result` for conditions and a script's
   `stderr`, which are not written unless mapped).
@@ -374,8 +380,10 @@ All `GET`, for any logged-in user:
 
 Admins manage secrets on the Secrets page (`PUT`/`DELETE /api/secrets/{name}`, body `{value,host}`);
 editors can list names and hosts (`GET /api/secrets`), never values. Each secret is bound to one host:
-`host:port` for SMTP and IMAP (with the default port filled in), or the exact base URL for AI.
+`host:port` for SMTP and IMAP (with the default port filled in), the exact base URL for AI, or the
+request URL's origin `scheme://host[:port]` (lower case) for `http_request`.
 Editors can change process settings, so the engine uses a secret only when the process's
-host:port or base URL matches the binding exactly; otherwise the step fails. Secret values never go into
+host:port, base URL or request origin matches the binding exactly; otherwise the step fails. That the secrets
+named in the process settings and in `http_request` steps exist is checked on save. Secret values never go into
 run logs, errors, data or script env vars: any value used in a run is replaced by `[secret]` in step
 inputs, outputs, errors and data writes.

@@ -40,7 +40,13 @@
         { "name": "aiSecret", "isAttr": true, "type": "String" },
         { "name": "aiFallback", "isAttr": true, "type": "String" },
         { "name": "logEnabled", "isAttr": true, "type": "String" },
-        { "name": "logLevel", "isAttr": true, "type": "String" }
+        { "name": "logLevel", "isAttr": true, "type": "String" },
+        { "name": "authSecret", "isAttr": true, "type": "String" },
+        { "name": "authHeader", "isAttr": true, "type": "String" },
+        { "name": "authPrefix", "isAttr": true, "type": "String" },
+        { "name": "op", "isAttr": true, "type": "String" },
+        { "name": "arg", "isAttr": true, "type": "String" },
+        { "name": "arg2", "isAttr": true, "type": "String" }
       ]
     },
     {

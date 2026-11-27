@@ -132,6 +132,20 @@ describe('runner:io in moddle', () => {
     expect(readIo(elements((await moddle.fromXML(xml)).rootElement)['m'])).toEqual(io);
   });
 
+  it('round-trips the HTTP and transform settings without warnings', async () => {
+    const moddle = newModdle();
+    const attrs =
+      'runner:authSecret="tok" runner:authHeader="X-Api-Key" runner:authPrefix="token " ' +
+      'runner:op="split" runner:arg="|" runner:arg2="1"';
+    const { rootElement, warnings } = await moddle.fromXML(
+      wrap(`<bpmn:serviceTask id="h" runner:kind="http" ${attrs} />`),
+    );
+    expect(warnings).toEqual([]);
+    const { xml } = await moddle.toXML(rootElement);
+    expect(xml).toContain(attrs);
+    expect(elements(rootElement)['h'].get('runner:authPrefix')).toBe('token ');
+  });
+
   it('is undefined without runner:io', async () => {
     const { rootElement } = await newModdle().fromXML(
       wrap('<bpmn:sendTask id="m" runner:to="a" />'),

@@ -20,22 +20,32 @@ def api(method, path, body=None):
         raise SystemExit(f"{method} {path}: {e.code} {e.read().decode()}")
 
 TAG = {"start": "startEvent", "stop": "endEvent", "if": "exclusiveGateway", "else": "exclusiveGateway",
-       "bash": "scriptTask", "mail": "sendTask", "recv": "receiveTask", "ai": "serviceTask", "call": "callActivity"}
+       "bash": "scriptTask", "mail": "sendTask", "recv": "receiveTask", "ai": "serviceTask", "call": "callActivity",
+       "http": "serviceTask", "set": "serviceTask", "transform": "serviceTask", "wait": "serviceTask"}
 SIZE = {"start": (36, 36), "stop": (36, 36), "if": (50, 50), "else": (50, 50)}
 
+def io(ins=(), outs=()):
+    """A runner:io block: ins are (name, source, value), outs are (name, key)."""
+    return ("<bpmn:extensionElements><runner:io>"
+            + "".join(f"<runner:in name={quoteattr(n)} source={quoteattr(s)} value={quoteattr(v)}/>" for n, s, v in ins)
+            + "".join(f"<runner:out name={quoteattr(n)} key={quoteattr(k)}/>" for n, k in outs)
+            + "</runner:io></bpmn:extensionElements>")
+
 def xml(nodes, flows, settings=None):
-    """nodes: (id, type, name, attrs, col, row); flows: (src, dst)."""
+    """nodes: (id, type, name, attrs, col, row[, (ins, outs)]), the last one a runner:io (see io());
+    flows: (src, dst)."""
     pos, out = {}, []
-    for nid, t, name, attrs, col, row in nodes:
+    for nid, t, name, attrs, col, row, *mapping in nodes:
         w, h = SIZE.get(t, (110, 80))
         cx, cy = 120 + col * 170, 140 + row * 140
         pos[nid] = (cx - w / 2, cy - h / 2, w, h)
         a = dict(attrs)
         if t in ("if", "else"): a["kind"] = t
-        if t == "ai": a["kind"] = "ai"
+        if t in ("ai", "http", "set", "transform", "wait"): a["kind"] = t
         if t == "bash": a.setdefault("shell", "bash")
         at = "".join(f" runner:{k}={quoteattr(v)}" for k, v in a.items())
-        out.append(f'<bpmn:{TAG[t]} id="{nid}" name={quoteattr(name)}{at}/>')
+        body = io(*mapping[0]) if mapping else ""
+        out.append(f'<bpmn:{TAG[t]} id="{nid}" name={quoteattr(name)}{at}>{body}</bpmn:{TAG[t]}>')
     for i, (s, d) in enumerate(flows):
         out.append(f'<bpmn:sequenceFlow id="f{i}" sourceRef="{s}" targetRef="{d}"/>')
     di = []
@@ -48,6 +58,8 @@ def xml(nodes, flows, settings=None):
             if abs((sy + sh / 2) - (dy + dh / 2)) > 1:
                 p += [(sx + sw / 2 + sw / 2 + 20, sy + sh / 2), (sx + sw + 20, dy + dh / 2)]
             p.append((dx, dy + dh / 2))
+        elif dx == sx:  # same column: straight down or up
+            p = [(sx + sw / 2, sy + sh), (dx + dw / 2, dy)] if dy > sy else [(sx + sw / 2, sy), (dx + dw / 2, dy + dh)]
         else:  # backward loop: go below both
             low = max(sy + sh, dy + dh) + 40
             p = [(sx + sw / 2, sy + sh), (sx + sw / 2, low), (dx + dw / 2, low), (dx + dw / 2, dy + dh)]
@@ -155,3 +167,59 @@ create("09 Always fails (error demo)",
         ("els", "else", "else", {}, 1, 1),
         ("e", "stop", "Done", {}, 3, 0)],
        [("s", "bad"), ("bad", "x"), ("bad", "els"), ("x", "e"), ("els", "e")])
+
+create("10 HTTP: fetch JSON",
+       [("s", "start", "Start", {}, 0, 0),
+        ("get", "http", "GET golang/go", {}, 1, 0,
+         ([("url", "text", "https://api.github.com/repos/golang/go")],
+          [("status", "http_status"), ("json:stargazers_count", "stars"), ("json:full_name", "repo")])),
+        ("e", "stop", "Done", {}, 2, 0)],
+       [("s", "get"), ("get", "e")], data={})
+
+create("11 HTTP: ask local Ollama",
+       [("s", "start", "Start", {}, 0, 0),
+        ("ask", "http", "POST /api/generate", {"timeoutSec": "120"}, 1, 0,
+         ([("url", "text", "http://localhost:11434/api/generate"), ("method", "text", "POST"),
+           ("headers", "text", "Content-Type: application/json"),
+           ("body", "text", '{"model":"qwen2.5-coder:7b","prompt":"${question}","stream":false}')],
+          [("status", "http_status"), ("json:response", "answer")])),
+        ("e", "stop", "Done", {}, 2, 0)],
+       [("s", "ask"), ("ask", "e")], data={"question": "What is BPMN in one sentence?"})
+
+create("12 Set data: calculator",
+       [("s", "start", "Start", {}, 0, 0),
+        ("inp", "set", "Price and quantity", {}, 1, 0,
+         ([("price", "text", "19.99"), ("qty", "text", "3")], [])),
+        ("calc", "set", "Total, VAT, gross", {}, 2, 0,
+         ([("total", "calc", "${price} * ${qty}"), ("vat", "calc", "${total} * 0.27"),
+           ("gross", "calc", "${total} + ${vat}"), ("summary", "text", "3 items: ${gross} incl. VAT")], [])),
+        ("e", "stop", "Done", {}, 3, 0)],
+       [("s", "inp"), ("inp", "calc"), ("calc", "e")], data={})
+
+def tr(nid, name, attrs, col, row, value, result):
+    """A transform node reading data key value and saving its result to data key result."""
+    return (nid, "transform", name, attrs, col, row, ([("value", "data", value)], [("result", result)]))
+
+create("13 Transform: parse text",
+       [("s", "start", "Start", {}, 0, 0),
+        tr("t1", "trim line", {"op": "trim"}, 1, 0, "line", "clean"),
+        tr("t2", "regex ID", {"op": "regex", "arg": r"ID: (\d+)"}, 1, 1, "clean", "id"),
+        tr("t3", "split | [1]", {"op": "split", "arg": "|", "arg2": "1"}, 1, 2, "clean", "name"),
+        tr("t4", "trim name", {"op": "trim"}, 1, 3, "name", "name"),
+        tr("t5", "remove 'Name: '", {"op": "replace", "arg": "Name: ", "arg2": ""}, 2, 0, "name", "name"),
+        tr("t6", "upper name", {"op": "upper"}, 2, 1, "name", "name_upper"),
+        tr("t7", "length of line", {"op": "length"}, 2, 2, "line", "line_length"),
+        tr("t8", "json user.roles.1", {"op": "json", "arg": "user.roles.1"}, 2, 3, "payload", "role"),
+        ("e", "stop", "Done", {}, 3, 3)],
+       [("s", "t1"), ("t1", "t2"), ("t2", "t3"), ("t3", "t4"), ("t4", "t5"), ("t5", "t6"), ("t6", "t7"),
+        ("t7", "t8"), ("t8", "e")],
+       data={"line": "  ID: 4711 | Name: Alice | alice@example.com  ",
+             "payload": '{"user":{"roles":["admin","dev"]}}'})
+
+create("14 Wait: 5 second pause",
+       [("s", "start", "Start", {}, 0, 0),
+        ("a", "set", "started", {}, 1, 0, ([("started", "text", "yes")], [])),
+        ("w", "wait", "Wait 5 s", {}, 2, 0, ([("seconds", "text", "5")], [("waitedSec", "waited")])),
+        ("b", "set", "finished", {}, 3, 0, ([("finished", "text", "yes")], [])),
+        ("e", "stop", "Done", {}, 4, 0)],
+       [("s", "a"), ("a", "w"), ("w", "b"), ("b", "e")], data={})

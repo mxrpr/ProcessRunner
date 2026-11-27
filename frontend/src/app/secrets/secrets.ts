@@ -9,7 +9,8 @@ import { Api, errorText, SecretInfo } from '../api';
   template: `
     <h1>Secrets</h1>
     <p class="muted">
-      A secret is only sent to its host (host:port for SMTP and IMAP, the base URL for AI).
+      A secret is only sent to its host (host:port for SMTP and IMAP, the base URL for AI,
+      scheme://host[:port] for HTTP requests).
     </p>
     @if (error()) {
       <p class="error" role="alert">{{ error() }}</p>

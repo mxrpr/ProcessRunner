@@ -79,4 +79,58 @@ describe('IoPanel', () => {
     source.dispatchEvent(new Event('change'));
     expect(emitted).toEqual([{ in: [{ name: 'to', source: 'data', value: '' }], out: [] }]);
   });
+
+  it('offers the calc source and explains the implicit outputs only for Set data', () => {
+    const { el, emitted, field } = create('set_data', {
+      in: [{ name: 'total', source: 'calc', value: '${a} * 2' }],
+      out: [],
+    });
+    const source = field('total: source') as unknown as HTMLSelectElement;
+    expect(source.value).toBe('calc');
+    expect(el.textContent).toContain('each row is saved to the data key of its name');
+    expect(el.querySelector('[aria-label="New output name"]')).toBeNull();
+    source.value = 'text';
+    source.dispatchEvent(new Event('change'));
+    expect(emitted).toEqual([{ in: [{ name: 'total', source: 'text', value: '' }], out: [] }]);
+
+    const mail = create('send_mail', { in: [], out: [] });
+    const options = [...(mail.field('To: source') as unknown as HTMLSelectElement).options];
+    expect(options.map((o) => o.value)).toEqual(['text', 'data']);
+  });
+
+  it('adds json: and header: outputs for HTTP and rejects a duplicate', () => {
+    const { f, el, emitted, button, field } = create('http_request', {
+      in: [],
+      out: [{ name: 'json:a.0', key: 'x' }],
+    });
+    field('New output name').value = 'items.0.id';
+    button('Add output').click();
+    const kind = field('New output kind') as unknown as HTMLSelectElement;
+    kind.value = 'header:';
+    kind.dispatchEvent(new Event('change'));
+    field('New output name').value = 'ETag';
+    button('Add output').click();
+    expect(emitted).toEqual([
+      {
+        in: [],
+        out: [
+          { name: 'json:a.0', key: 'x' },
+          { name: 'json:items.0.id', key: 'items.0.id' },
+        ],
+      },
+      {
+        in: [],
+        out: [
+          { name: 'json:a.0', key: 'x' },
+          { name: 'header:ETag', key: 'ETag' },
+        ],
+      },
+    ]);
+    kind.value = 'json:';
+    kind.dispatchEvent(new Event('change'));
+    field('New output name').value = 'a.0';
+    button('Add output').click();
+    f.detectChanges();
+    expect(el.textContent).toContain('Output "a.0" exists already.');
+  });
 });

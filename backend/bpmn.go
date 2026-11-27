@@ -18,9 +18,10 @@ const (
 // Node is one process element. For if/else gateways with a condition, Out[0] is the
 // "true" target and Out[1] the else target (sorted so by parseBPMN).
 type Node struct {
-	ID    string
-	Name  string
-	Type  string // start, stop, if, else, send_mail, run_bash_ps, call_process, receive_mail, ai_prompt
+	ID   string
+	Name string
+	Type string // start, stop, if, else, send_mail, run_bash_ps, call_process, receive_mail, ai_prompt,
+	// http_request, set_data, transform, wait
 	Attrs map[string]string
 	Out   []string
 	// Inputs and Outputs are the parameter mapping from runner:io, or converted from the old attributes.
@@ -62,11 +63,16 @@ type Graph struct {
 // secretSettings are the process settings that name a secret.
 var secretSettings = []string{"smtpSecret", "imapSecret", "aiSecret"}
 
-// Secrets returns the names of the secrets g's settings refer to.
+// Secrets returns the names of the secrets g's settings and http_request steps refer to.
 func (g *Graph) Secrets() []string {
 	var names []string
 	for _, k := range secretSettings {
 		if v := g.Settings[k]; v != "" {
+			names = append(names, v)
+		}
+	}
+	for _, n := range g.Nodes {
+		if v := n.Attrs["authSecret"]; v != "" {
 			names = append(names, v)
 		}
 	}
@@ -130,6 +136,9 @@ var bpmnTypes = map[string]string{
 	"serviceTask":      "service",
 }
 
+// serviceKinds maps the runner:kind of a serviceTask to its type.
+var serviceKinds = map[string]string{"ai": "ai_prompt", "http": "http_request", "set": "set_data", "transform": "transform", "wait": "wait"}
+
 // ignored are BPMN children of a process that carry no behaviour.
 var ignored = map[string]bool{"documentation": true, "extensionElements": true, "textAnnotation": true, "association": true}
 
@@ -167,10 +176,9 @@ func parseBPMN(src string) (*Graph, error) {
 		}
 		n := &Node{ID: e.ID, Name: e.Name, Type: typ, Attrs: runnerAttrs(e.Attrs)}
 		if typ == "service" {
-			if n.Attrs["kind"] != "ai" {
-				return nil, fmt.Errorf("service task %s needs runner:kind \"ai\"", e.ID)
+			if n.Type = serviceKinds[n.Attrs["kind"]]; n.Type == "" {
+				return nil, fmt.Errorf("service task %s needs runner:kind ai, http, set, transform or wait", e.ID)
 			}
-			n.Type = "ai_prompt"
 		}
 		if typ == "gateway" {
 			n.Type = n.Attrs["kind"]
@@ -283,6 +291,11 @@ func label(n *Node) string {
 	return n.ID
 }
 
+// literal returns in's value when it is a text without ${key}, so that it can be checked on save.
+func literal(in ioIn) (string, bool) {
+	return in.Value, in.Source == "text" && !strings.Contains(in.Value, "${")
+}
+
 func wantOut(n *Node, want int) error {
 	if len(n.Out) != want {
 		return fmt.Errorf("needs exactly %d outgoing flow(s), has %d", want, len(n.Out))
@@ -321,6 +334,50 @@ func checkNode(g *Graph, n *Node) error {
 		}
 		if err := checkInt(n.Attrs, "timeoutSec", 1, maxTimeoutSec); err != nil {
 			return err
+		}
+		return wantOut(n, 1)
+	case "http_request":
+		if strings.TrimSpace(n.input("url").Value) == "" {
+			return errors.New("url is empty")
+		}
+		if v, ok := literal(n.input("url")); ok {
+			if _, err := parseHTTPURL(v); err != nil {
+				return err
+			}
+		}
+		if v, ok := literal(n.input("method")); ok {
+			if _, err := httpMethod(v); err != nil {
+				return err
+			}
+		}
+		if err := checkInt(n.Attrs, "timeoutSec", 1, maxHTTPTimeoutSec); err != nil {
+			return err
+		}
+		return wantOut(n, 1)
+	case "set_data":
+		return wantOut(n, 1)
+	case "transform":
+		if n.input("value").Name == "" {
+			return errors.New("input value is not set")
+		}
+		if err := checkTransform(n.Attrs); err != nil {
+			return err
+		}
+		return wantOut(n, 1)
+	case "wait":
+		sec, until := n.input("seconds"), n.input("until")
+		if (sec.Name == "") == (until.Name == "") {
+			return errors.New("set exactly one of the inputs seconds and until")
+		}
+		if v, ok := literal(sec); ok {
+			if _, err := parseWaitSeconds(v); err != nil {
+				return err
+			}
+		}
+		if v, ok := literal(until); ok {
+			if _, err := parseClock(v); err != nil {
+				return err
+			}
 		}
 		return wantOut(n, 1)
 	case "call_process":

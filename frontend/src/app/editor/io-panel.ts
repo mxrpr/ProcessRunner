@@ -33,8 +33,11 @@ interface OutputRow {
                 (change)="setSource(p.name, $event)"
                 [disabled]="disabled()"
               >
-                <option value="text" [selected]="p.in.source !== 'data'">text</option>
+                <option value="text" [selected]="p.in.source === 'text'">text</option>
                 <option value="data" [selected]="p.in.source === 'data'">data key</option>
+                @if (def().assign) {
+                  <option value="calc" [selected]="p.in.source === 'calc'">calc</option>
+                }
               </select>
             }
             @if (p.extra) {
@@ -68,6 +71,7 @@ interface OutputRow {
           } @else {
             <input
               [attr.aria-label]="p.label"
+              [placeholder]="p.in.source === 'calc' ? 'e.g. (\${a} + 2) * \${b}' : ''"
               [value]="p.in.value"
               (change)="setValue(p.name, $event, false)"
               [disabled]="disabled()"
@@ -86,7 +90,15 @@ interface OutputRow {
     </details>
     <details class="settings-card" open>
       <summary class="settings-card-title">Outputs</summary>
-      <p class="hint io-hint">Data key to save each output to; empty = not saved.</p>
+      @if (def().assign) {
+        <p class="hint io-hint">
+          No mapping: each row is saved to the data key of its name, top to bottom, so a row sees
+          the values of the rows above it. calc: + - * / % and parentheses over numbers and
+          {{ '\${key}' }}.
+        </p>
+      } @else {
+        <p class="hint io-hint">Data key to save each output to; empty = not saved.</p>
+      }
       @for (o of outputRows(); track $index) {
         <div class="io-param">
           <div class="io-head">
@@ -123,19 +135,22 @@ interface OutputRow {
           Save all key=value lines under their own names
         </label>
       }
-      @if ((def().kv || def().extraOutputs) && !disabled()) {
+      @if ((def().kv || def().extraOutputs || def().outputPrefixes) && !disabled()) {
         <div class="row io-add">
-          <input
-            #newOut
-            [placeholder]="def().kv ? 'key of a key=value line' : 'key in the called process'"
-            aria-label="New output name"
-          />
+          @if (def().outputPrefixes; as prefixes) {
+            <select aria-label="New output kind" (change)="setPrefix($event)">
+              @for (p of prefixes; track p) {
+                <option [value]="p" [selected]="p === prefix()">{{ p }}</option>
+              }
+            </select>
+          }
+          <input #newOut [placeholder]="addOutHint()" aria-label="New output name" />
           <button class="btn btn-secondary btn-sm" (click)="addOutput(newOut)">
             {{ def().kv ? 'Add key=value output' : 'Add output' }}
           </button>
         </div>
       }
-      @if (!outputRows().length && !def().kv && !def().extraOutputs) {
+      @if (!outputRows().length && !def().kv && !def().extraOutputs && !def().assign) {
         <p class="empty">No outputs.</p>
       }
     </details>
@@ -192,9 +207,24 @@ export class IoPanel {
 
   protected saveAll = computed(() => this.io().out.some((o) => o.name === 'kv:*'));
 
-  protected extraInHint = computed(() =>
-    this.def().type === 'call_process' ? 'key in the called process' : 'name (env RUNNER_<NAME>)',
-  );
+  protected extraInHint = computed(() => {
+    if (this.def().type === 'call_process') return 'key in the called process';
+    return this.def().assign ? 'data key to set' : 'name (env RUNNER_<NAME>)';
+  });
+
+  /** The prefix of the next prefixed output (json: or header:), picked in the add row. */
+  protected prefix = signal('json:');
+
+  protected addOutHint = computed(() => {
+    const d = this.def();
+    if (d.kv) return 'key of a key=value line';
+    if (!d.outputPrefixes) return 'key in the called process';
+    return this.prefix() === 'json:' ? 'path, e.g. items.0.id' : 'header name, e.g. ETag';
+  });
+
+  protected setPrefix(event: Event) {
+    this.prefix.set((event.target as HTMLSelectElement).value);
+  }
 
   private emit(io: Io) {
     this.error.set('');
@@ -241,13 +271,15 @@ export class IoPanel {
     this.emit({ ...this.io(), in: [...this.io().in, { name, source: 'text', value: '' }] });
   }
 
-  /** Adds kv:<name> (bash, AI) or a callee key (call; one callee key may go to several caller keys). */
+  /** Adds kv:<name> (bash, AI), json:<path> or header:<Name> (HTTP), or a callee key (call; one callee
+   * key may go to several caller keys). */
   protected addOutput(field: HTMLInputElement) {
     const n = field.value.trim();
     if (!KEY_RE.test(n)) return this.error.set(badName(n));
-    const name = this.def().kv ? 'kv:' + n : n;
+    const prefix = this.def().kv ? 'kv:' : this.def().outputPrefixes ? this.prefix() : '';
+    const name = prefix + n;
     const out = this.io().out;
-    if (this.def().kv && out.some((o) => o.name === name))
+    if (prefix && out.some((o) => o.name === name))
       return this.error.set(`Output "${n}" exists already.`);
     field.value = '';
     // Saved under its own name, unless another output saves to that key already.

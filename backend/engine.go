@@ -361,6 +361,18 @@ func (r *runner) execNode(g *Graph, n *Node, step *Step) (string, map[string]str
 		results, err = r.receiveMailStep(g, n, step, in)
 	case "ai_prompt":
 		results, kv, err = r.aiStep(g, n, step, in)
+	case "http_request":
+		results, err = r.httpStep(n, in)
+	case "set_data":
+		// Implicit outputs: each input is written to the data key of its name.
+		maps.Copy(step.Outputs, in)
+		return n.Out[0], in, nil
+	case "transform":
+		var v string
+		v, err = transform(n.Attrs, in["value"])
+		results = map[string]string{"result": v}
+	case "wait":
+		results, err = waitStep(r.ctx, in)
 	default: // start
 		return n.Out[0], nil, nil
 	}

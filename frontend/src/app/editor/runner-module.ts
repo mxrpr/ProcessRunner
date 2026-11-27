@@ -1,4 +1,4 @@
-// bpmn-js module: palette and context pad limited to our 9 element types.
+// bpmn-js module: palette and context pad limited to our 13 element types.
 // diagram-js services are untyped (`any`) in bpmn-js's own typings, so they are typed loosely here too.
 import { is } from 'bpmn-js/lib/util/ModelUtil';
 import { hasParams, RUNNER_TYPES, RunnerTypeDef } from './runner-types';
