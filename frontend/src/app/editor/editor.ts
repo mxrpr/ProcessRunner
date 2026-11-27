@@ -18,6 +18,7 @@ import { firstValueFrom } from 'rxjs';
 // rejects. Undeclared namespaced attributes live in $attrs, where the conversion on load reads them.
 import runnerModdle from '../../assets/runner-moddle.json';
 import { Api, errorText, ProcessSummary, SecretInfo } from '../api';
+import { STYLES } from './element-style';
 import { gridLinesModule } from './grid-lines';
 import { IoPanel } from './io-panel';
 import { ProcessData } from './process-data';
@@ -189,7 +190,20 @@ interface FlowSelection extends Target {
       }
     </div>
     <div class="editor">
-      <div #canvas class="canvas"></div>
+      <!-- bpmn-js appends its canvas after the legend, which floats above it in the bottom-left corner. -->
+      <div #canvas class="canvas">
+        <details class="legend" open>
+          <summary>Legend</summary>
+          <ul>
+            @for (s of legend; track s.label) {
+              <li>
+                <span class="legend-dot" [style.background]="s.stroke"></span>
+                {{ s.label }}
+              </li>
+            }
+          </ul>
+        </details>
+      </div>
       <aside class="panel" [class.wide]="tab() === 'log'">
         <div class="tabs" role="tablist">
           <button role="tab" [attr.aria-selected]="tab() === 'props'" (click)="showProps()">
@@ -432,6 +446,7 @@ export class Editor implements AfterViewInit, OnDestroy {
   protected transformOps = Object.keys(TRANSFORM_ARGS);
   protected hasParams = hasParams;
   protected settings = SETTINGS;
+  protected legend = Object.values(STYLES);
   name = signal('');
   tab = signal<'props' | 'data' | 'log'>('props');
   selected = signal<Selection | null>(null);

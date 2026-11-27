@@ -480,6 +480,47 @@ app-editor {
 .canvas {
   flex: 1;
   min-width: 0;
+  position: relative;
+}
+/* Colour legend of the canvas (editor/element-style.ts); bottom left, clear of the palette and the bpmn.io logo. */
+.legend {
+  position: absolute;
+  left: var(--space-3);
+  bottom: var(--space-3);
+  z-index: 10;
+  padding: var(--space-1) var(--space-2);
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid var(--grey-200);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  color: var(--grey-600);
+}
+.legend summary {
+  cursor: pointer;
+}
+.legend ul {
+  list-style: none;
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 2px var(--space-3);
+}
+.legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--grey-800);
+}
+.legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+/* The drag preview is an outline only; a shadow there would blur it. */
+.djs-dragger * {
+  filter: none;
 }
 /* Palette and context-pad icons that bpmn-font lacks (RUNNER_TYPES icon), drawn with the geometry of the canvas icons
    in editor/runner-renderer.ts: http's globe in its 18px icon box, switch's diamond with three lines in its 50px

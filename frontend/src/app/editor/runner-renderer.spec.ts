@@ -37,24 +37,28 @@ describe('runnerRendererModule', () => {
   const icons = (gfx: SVGElement) =>
     [...gfx.querySelectorAll('text.runner-icon')].map((t) => t.textContent);
 
-  it('takes our service task kinds and gateway kinds, and leaves everything else to bpmn-js', () => {
+  it('takes all our element types, and leaves other elements and labels to bpmn-js', () => {
     const renderer = svc('runnerRenderer');
-    for (const kind of ['http', 'set', 'transform', 'wait', 'foreach']) {
-      expect(renderer.canRender(shape('bpmn:ServiceTask', kind))).toBe(true);
-    }
-    for (const kind of ['if', 'else', 'switch']) {
-      expect(renderer.canRender(shape('bpmn:ExclusiveGateway', kind))).toBe(true);
-    }
-    const others = [
-      shape('bpmn:ServiceTask'),
+    const ours = [
+      shape('bpmn:StartEvent'),
+      shape('bpmn:EndEvent'),
+      shape('bpmn:SendTask'),
+      shape('bpmn:ReceiveTask'),
+      shape('bpmn:ScriptTask'),
+      shape('bpmn:CallActivity'),
       shape('bpmn:ServiceTask', 'ai'),
+      ...['http', 'set', 'transform', 'wait', 'foreach'].map((k) => shape('bpmn:ServiceTask', k)),
+      ...['if', 'else', 'switch'].map((k) => shape('bpmn:ExclusiveGateway', k)),
+    ];
+    for (const el of ours) expect(renderer.canRender(el)).toBe(true);
+    const others = [
+      shape('bpmn:Task'),
+      shape('bpmn:ServiceTask'),
       shape('bpmn:ServiceTask', 'if'),
       shape('bpmn:ServiceTask', 'loop'),
       shape('bpmn:ExclusiveGateway'),
       shape('bpmn:ExclusiveGateway', 'wait'),
-      shape('bpmn:ScriptTask', 'ai'),
-      shape('bpmn:SendTask'),
-      shape('bpmn:StartEvent'),
+      shape('bpmn:IntermediateThrowEvent'),
     ];
     for (const el of others) expect(renderer.canRender(el)).toBe(false);
     // A gateway's external label shares its business object but stays a normal label.
@@ -119,14 +123,84 @@ describe('runnerRendererModule', () => {
     expect(gateway(undefined, false).querySelectorAll('path').length).toBe(0);
   });
 
-  it('colours the icon like the outline: the di border colour, else the default', () => {
+  it('colours the icon like the outline: the di border colour, else the style stroke', () => {
     const red = shape('bpmn:ServiceTask', 'wait');
     red.di.set('color:border-color', '#ff0000');
     expect(render(red).querySelector('text.runner-icon')?.getAttribute('fill')).toBe('#ff0000');
-    // Without one, bpmn-js's default stroke (jsdom reports the outline's style as rgb).
+    // jsdom reports the shape's style as rgb.
     const gfx = render(shape('bpmn:ServiceTask', 'set'));
-    expect(gfx.querySelector('rect')?.style.stroke).toBe('rgb(34, 36, 42)');
-    expect(gfx.querySelector('text.runner-icon')?.getAttribute('fill')).toBe('hsl(225, 10%, 15%)');
+    expect(gfx.querySelector('rect')?.style.stroke).toBe('rgb(47, 109, 179)');
+    expect(gfx.querySelector('text.runner-icon')?.getAttribute('fill')).toBe('#2f6db3');
+  });
+
+  it('fills the main shape with the style gradient and a shadow, and keeps markers flat', () => {
+    const send = render(shape('bpmn:SendTask', undefined, { name: 'Mail' }));
+    const rect = send.querySelector('rect')!;
+    expect(rect.style.fill).toMatch(/^url\("?#runner-style-\d+-integration"?\)$/);
+    expect(rect.getAttribute('filter')).toMatch(/^url\(#runner-style-\d+-shadow\)$/);
+    expect(rect.style.stroke).toBe('rgb(31, 127, 128)');
+    // The envelope keeps bpmn-js's colours (a stroke-filled envelope with fill-coloured lines), without the shadow.
+    const envelope = send.querySelector('path')!;
+    expect(envelope.style.fill).toBe('rgb(31, 127, 128)');
+    expect(envelope.style.stroke).toBe('rgb(241, 250, 250)');
+    expect(envelope.getAttribute('filter')).toBeNull();
+    // The label keeps bpmn-js's default near-black, not the stroke colour.
+    expect(send.querySelector<SVGElement>('.djs-label')?.style.fill).toBe('rgb(34, 36, 42)');
+    // Events and gateways: the circle and the diamond.
+    const start = render(shape('bpmn:StartEvent')).querySelector('circle')!;
+    expect(start.style.fill).toMatch(/-start"?\)$/);
+    const stop = render(shape('bpmn:EndEvent')).querySelector('circle')!;
+    expect(stop.style.fill).toMatch(/-stop"?\)$/);
+    expect(stop.style.stroke).toBe('rgb(194, 65, 47)');
+    const gw = render(shape('bpmn:ExclusiveGateway', 'switch')).querySelector('polygon')!;
+    expect(gw.style.fill).toMatch(/-decision"?\)$/);
+    expect(gw.getAttribute('filter')).toMatch(/-shadow\)$/);
+  });
+
+  it('adds the shadow filter and one gradient per style to the canvas defs', () => {
+    const defs = svc('canvas')._svg.querySelector('defs')!;
+    const ids = [...defs.querySelectorAll('linearGradient')].map((g) => g.id.replace(/^.*-/, ''));
+    expect(ids).toEqual([
+      'start',
+      'stop',
+      'decision',
+      'data',
+      'integration',
+      'ai',
+      'process',
+      'script',
+    ]);
+    const stops = defs.querySelectorAll('[id$="-ai"] stop');
+    expect([...stops].map((s) => s.getAttribute('stop-color'))).toEqual(['#faf5fe', '#ece0f7']);
+    expect(defs.querySelector('filter feDropShadow')?.getAttribute('dy')).toBe('2');
+  });
+
+  it('uses the di colours instead of the style, flat, with the label in the di border colour', () => {
+    const el = shape('bpmn:ScriptTask', undefined, { name: 'Run' });
+    el.di.set('bioc:fill', '#ffff00');
+    el.di.set('bioc:stroke', '#0000ff');
+    const gfx = render(el);
+    const rect = gfx.querySelector('rect')!;
+    expect(rect.style.fill).toBe('rgb(255, 255, 0)');
+    expect(rect.style.stroke).toBe('rgb(0, 0, 255)');
+    expect(rect.getAttribute('filter')).toMatch(/-shadow\)$/);
+    // bpmn-js's own rule: a label without its own colour takes the border colour.
+    expect(gfx.querySelector<SVGElement>('.djs-label')?.style.fill).toBe('rgb(0, 0, 255)');
+    // The color: namespace (bpmn-js's colour picker) works the same, a fill alone keeps the style stroke.
+    const blue = shape('bpmn:ServiceTask', 'http');
+    blue.di.set('color:background-color', '#00ffff');
+    const httpRect = render(blue).querySelector('rect')!;
+    expect(httpRect.style.fill).toBe('rgb(0, 255, 255)');
+    expect(httpRect.style.stroke).toBe('rgb(31, 127, 128)');
+  });
+
+  it('keeps the colours a caller passes, as bpmn-js does', () => {
+    const gfx = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    const el = shape('bpmn:ReceiveTask', undefined, { name: 'Inbox' });
+    const main = svc('runnerRenderer').drawShape(gfx, el, { fill: '#123456', stroke: '#654321' });
+    expect(main.style.fill).toBe('rgb(18, 52, 86)');
+    expect(main.style.stroke).toBe('rgb(101, 67, 33)');
+    expect(gfx.querySelector<SVGElement>('.djs-label')?.style.fill).toBe('rgb(101, 67, 33)');
   });
 
   it('draws from the current runner:kind on every render', () => {

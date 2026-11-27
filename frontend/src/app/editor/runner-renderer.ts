@@ -1,8 +1,11 @@
-// bpmn-js module: our ServiceTask and ExclusiveGateway kinds get their own icon on the canvas. bpmn-js draws a gear
-// on every ServiceTask, and an X on an exclusive gateway only when its di has isMarkerVisible (set for new gateways,
-// unset in imported XML), so kinds would otherwise look alike. ai (the gear) and all other elements keep the default rendering.
-import { getStrokeColor } from 'bpmn-js/lib/draw/BpmnRenderUtil';
+// bpmn-js module: our element types drawn in their category colours (element-style.ts), with a gradient fill and a
+// drop shadow, and our ServiceTask and ExclusiveGateway kinds with their own icon. bpmn-js draws a gear on every
+// ServiceTask, and an X on an exclusive gateway only when its di has isMarkerVisible (set for new gateways, unset in
+// imported XML), so kinds would otherwise look alike. ai keeps bpmn-js's gear, the other types bpmn-js's shape and
+// markers; elements that are not ours keep the default rendering.
+import { getFillColor, getLabelColor, getStrokeColor } from 'bpmn-js/lib/draw/BpmnRenderUtil';
 import BaseRenderer from 'diagram-js/lib/draw/BaseRenderer';
+import { STYLES, styleKeyOf } from './element-style';
 import { RunnerTypeDef, runnerTypeOf } from './runner-types';
 
 type Kind = NonNullable<RunnerTypeDef['kind']>;
@@ -79,30 +82,102 @@ export function renderedKind(element: any): Exclude<Kind, 'ai'> | undefined {
   return kind === 'ai' ? undefined : kind;
 }
 
+/** Our type of a shape this renderer draws; labels share their element's business object but are not ours. */
+function styledType(element: any): RunnerTypeDef | undefined {
+  return element?.type === 'label' ? undefined : runnerTypeOf(element?.businessObject);
+}
+
+/** Per renderer, so two editors on a page do not share def ids. */
+let instances = 0;
+
+/** The shadow filter and one fill gradient per style, in the canvas defs (as grid-lines.ts adds its pattern). */
+function addDefs(svg: SVGSVGElement, prefix: string) {
+  const defs = svg.querySelector('defs') ?? svg.appendChild(el('defs', {}));
+  // A region larger than the default 10% margin, so the blur below small shapes (36px events) is not clipped.
+  const shadow = el('filter', {
+    id: `${prefix}-shadow`,
+    x: '-20%',
+    y: '-20%',
+    width: '140%',
+    height: '150%',
+  });
+  shadow.append(
+    el('feDropShadow', {
+      dx: 0,
+      dy: 2,
+      stdDeviation: 2,
+      'flood-color': '#171a1f',
+      'flood-opacity': 0.18,
+    }),
+  );
+  defs.append(shadow);
+  for (const [key, style] of Object.entries(STYLES)) {
+    const gradient = el('linearGradient', { id: `${prefix}-${key}`, x1: 0, y1: 0, x2: 0, y2: 1 });
+    gradient.append(
+      el('stop', { offset: 0, 'stop-color': style.top }),
+      el('stop', { offset: 1, 'stop-color': style.bottom }),
+    );
+    defs.append(gradient);
+  }
+}
+
 class RunnerRenderer extends BaseRenderer {
-  static $inject = ['eventBus', 'bpmnRenderer', 'pathMap', 'config.bpmnRenderer'];
+  static $inject = ['eventBus', 'bpmnRenderer', 'pathMap', 'canvas', 'config.bpmnRenderer'];
+  private prefix = `runner-style-${++instances}`;
 
   constructor(
     eventBus: any,
     private bpmnRenderer: any,
     private pathMap: any,
-    private config: { defaultStrokeColor?: string } | undefined,
+    canvas: any,
+    private config: { defaultStrokeColor?: string; defaultLabelColor?: string } | undefined,
   ) {
-    // Above BpmnRenderer's default priority (1000), so we draw our kinds first.
+    // Above BpmnRenderer's default priority (1000), so we draw our types first.
     super(eventBus, 1500);
+    eventBus.on('diagram.init', () => addDefs(canvas._svg, this.prefix));
   }
 
   override canRender(element: any): boolean {
-    return !!renderedKind(element);
+    return !!styledType(element);
   }
 
+  /** bpmn-js's shape (or our kind's) in the style's colours: the di colours, else the caller's, else ours. The
+   * shadow and gradient go on the main shape only, so markers, icons and the label stay crisp. */
   override drawShape(
     parentGfx: SVGElement,
     element: any,
-    attrs: { stroke?: string } = {},
+    attrs: { fill?: string; stroke?: string } = {},
+  ): SVGElement {
+    const key = styleKeyOf(styledType(element)!.type);
+    const style = STYLES[key];
+    const fill = getFillColor(element, style.top, attrs.fill);
+    const stroke = getStrokeColor(element, style.stroke, attrs.stroke);
+    const shape = this.drawKind(parentGfx, element, { ...attrs, fill, stroke });
+    // A di or caller fill stays flat; only our default gets the gradient.
+    if (fill === style.top) shape.style.fill = `url(#${this.prefix}-${key})`;
+    shape.setAttribute('filter', `url(#${this.prefix}-shadow)`);
+    // bpmn-js colours a task's label with attrs.stroke; keep the label colour it uses without one (black by default).
+    const label = parentGfx.querySelector<SVGElement>('.djs-label');
+    label?.style.setProperty(
+      'fill',
+      getLabelColor(
+        element,
+        this.config?.defaultLabelColor,
+        this.config?.defaultStrokeColor,
+        attrs.stroke,
+      ),
+    );
+    return shape;
+  }
+
+  /** Draws the shape with its markers and icon and returns the main shape (rect, circle or diamond). */
+  private drawKind(
+    parentGfx: SVGElement,
+    element: any,
+    attrs: { fill: string; stroke: string },
   ): SVGElement {
     const kind = renderedKind(element);
-    const color = getStrokeColor(element, this.config?.defaultStrokeColor, attrs.stroke);
+    const color = attrs.stroke;
     if (!kind) return this.bpmnRenderer.drawShape(parentGfx, element, attrs);
     const handlers = this.bpmnRenderer.handlers;
     if (kind === 'if' || kind === 'else' || kind === 'switch') {

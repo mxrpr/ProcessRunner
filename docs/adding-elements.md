@@ -30,7 +30,8 @@ type is needed. The example below shows it for kind `http`, the way `http_reques
    `kind`, `icon` (a `bpmn-icon-*` class from bpmn-font, or a `runner-icon-*` class in `styles.css`; it should match
    the canvas icon in `app/editor/runner-renderer.ts`), `title`, `fields` (non-data settings), `inputs`, `outputs`
    and the flags. They must be the same as `ioSpecs`. The palette, the context pad and the Inputs/Outputs cards
-   are built from this list.
+   are built from this list. Put the type in a colour category in `STYLE_OF` in `app/editor/element-style.ts`
+   (the build fails until you do); it colours the shape on the canvas, its palette icon and the legend.
 6. `assets/runner-moddle.json`: declare any new `runner:*` setting attribute, unless its name clashes with a
    built-in BPMN property (as `script`, `from` and `body` do). Leave clashing names undeclared; they still round-trip.
 7. `app/editor/editor.ts`: give the new settings a label, and a special input such as a select or textarea if they need one.

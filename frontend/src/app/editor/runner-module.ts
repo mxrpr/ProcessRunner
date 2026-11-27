@@ -1,6 +1,7 @@
 // bpmn-js module: palette and context pad limited to our element types.
 // diagram-js services are untyped (`any`) in bpmn-js's own typings, so they are typed loosely here too.
 import { is } from 'bpmn-js/lib/util/ModelUtil';
+import { entryHtml } from './element-style';
 import { hasParams, RUNNER_TYPES, RunnerTypeDef } from './runner-types';
 
 /** Modeler config key `runner`: editors may not save bash/pwsh steps, so they do not get the tool. */
@@ -81,6 +82,7 @@ class RunnerPaletteProvider {
         this.create.start(e, createShape(this.elementFactory, this.bpmnFactory, def));
       entries['create.' + def.type] = {
         group: 'runner',
+        html: entryHtml(def.type),
         className: def.icon,
         title: def.title,
         action: { dragstart: start, click: start },
@@ -129,6 +131,7 @@ class RunnerContextPadProvider {
         const shape = () => createShape(this.elementFactory, this.bpmnFactory, def);
         kept['append.' + def.type] = {
           group: 'model',
+          html: entryHtml(def.type),
           className: def.icon,
           title: 'Append ' + def.title,
           action: {
