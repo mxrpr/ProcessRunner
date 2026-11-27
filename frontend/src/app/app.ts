@@ -19,6 +19,7 @@ import { Api, errorText } from './api';
             @if (api.isAdmin()) {
               <a routerLink="/users" routerLinkActive="active">Users</a>
               <a routerLink="/secrets" routerLinkActive="active">Secrets</a>
+              <a routerLink="/settings" routerLinkActive="active">Settings</a>
             }
           </nav>
         </aside>

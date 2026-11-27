@@ -23,7 +23,7 @@ RUN apk add --no-cache bash coreutils ca-certificates tzdata \
  && mkdir /data && chown runner /data
 COPY --from=server /out/process-runner /app/process-runner
 COPY --from=ui /src/frontend/dist/frontend/browser /app/static
-ENV ADDR=0.0.0.0:8080 DATA_DIR=/data STATIC_DIR=/app/static LOG_LEVEL=info
+ENV ADDR=0.0.0.0:8080 DATA_DIR=/data STATIC_DIR=/app/static
 USER runner
 VOLUME /data
 EXPOSE 8080

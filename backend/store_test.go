@@ -230,7 +230,7 @@ func TestNewStoreFreshDir(t *testing.T) {
 			t.Errorf("%s: mode %v (%v), want 0600", e.Name(), info.Mode().Perm(), err)
 		}
 	}
-	if want := []string{"logs", "runner.db", "runner.db-shm", "runner.db-wal"}; !reflect.DeepEqual(names, want) {
+	if want := []string{"logs", "runner.db", "runner.db-shm", "runner.db-wal", "secret.key"}; !reflect.DeepEqual(names, want) {
 		t.Errorf("files = %v, want %v", names, want)
 	}
 	if s, err = NewStore(dir); err != nil { // a restart keeps the data

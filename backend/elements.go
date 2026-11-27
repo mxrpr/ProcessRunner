@@ -53,14 +53,14 @@ func envName(k string) string {
 	return "RUNNER_" + string(b)
 }
 
-// scriptEnv is the server env (minus the SMTP password) plus every data value and every mapped
-// input as RUNNER_<NAME>; an input wins over a data value with the same name. Values go in through
-// env vars, never into the script text, so they cannot inject shell code. Keys that map to the same
-// name (a-b, a_b): the one sorting last wins.
+// scriptEnv is the server env (minus SECRET_KEY and the SMTP password of older setups) plus every data
+// value and every mapped input as RUNNER_<NAME>; an input wins over a data value with the same name.
+// Values go in through env vars, never into the script text, so they cannot inject shell code. Keys that
+// map to the same name (a-b, a_b): the one sorting last wins.
 func scriptEnv(vars, inputs map[string]string) []string {
 	var env []string
 	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "SMTP_PASS=") && !strings.HasPrefix(e, "RUNNER_") {
+		if !strings.HasPrefix(e, "SECRET_KEY=") && !strings.HasPrefix(e, "SMTP_PASS=") && !strings.HasPrefix(e, "RUNNER_") {
 			env = append(env, e)
 		}
 	}
@@ -133,23 +133,21 @@ func runScript(ctx context.Context, n *Node, script string, env []string) (scrip
 }
 
 // smtpConfig is a mail server for send_mail. tls is starttls (required), tls (implicit TLS), none,
-// or "" for the SMTP_* env config: STARTTLS when the server offers it.
+// or auto: STARTTLS when the server offers it (what the SMTP_* env vars of older versions did).
 type smtpConfig struct{ host, port, user, pass, from, tls string }
 
-// smtpConfig returns the process's SMTP settings when smtpHost is set, else the SMTP_* env vars,
-// so processes without settings keep working.
-func (r *runner) smtpConfig(ps map[string]string) (smtpConfig, error) {
-	if ps["smtpHost"] == "" {
-		return smtpConfig{host: os.Getenv("SMTP_HOST"), port: cmp.Or(os.Getenv("SMTP_PORT"), "25"),
-			user: os.Getenv("SMTP_USER"), pass: os.Getenv("SMTP_PASS"), from: os.Getenv("SMTP_FROM")}, nil
+// smtpConfig returns the SMTP settings g runs with, with the password from the secret bound to host:port.
+func (r *runner) smtpConfig(g *Graph) (smtpConfig, error) {
+	ps, err := r.settings(g)
+	if err != nil {
+		return smtpConfig{}, err
 	}
 	c := smtpConfig{host: ps["smtpHost"], port: ps["smtpPort"], user: ps["smtpUser"], from: ps["smtpFrom"],
 		tls: cmp.Or(ps["smtpTLS"], "starttls")}
 	if c.port == "" {
-		c.port = map[string]string{"starttls": "587", "tls": "465", "none": "25"}[c.tls]
+		c.port = map[string]string{"starttls": "587", "tls": "465", "none": "25", "auto": "25"}[c.tls]
 	}
 	if name := ps["smtpSecret"]; name != "" {
-		var err error
 		if c.pass, err = r.secret(name, net.JoinHostPort(c.host, c.port)); err != nil {
 			return c, err
 		}
@@ -167,7 +165,7 @@ func sendMail(ctx context.Context, c smtpConfig, to, subject, body string) error
 		return errors.New("subject must be a single line")
 	}
 	if c.host == "" || c.from == "" {
-		return errors.New("no mail server: set smtpHost and smtpFrom in the process settings, or SMTP_HOST and SMTP_FROM on the server")
+		return errors.New("no mail server: set smtpHost and smtpFrom in the process settings or on the Settings page")
 	}
 	ctx, cancel := context.WithTimeout(ctx, smtpTimeout)
 	defer cancel()
@@ -188,9 +186,9 @@ func sendMail(ctx context.Context, c smtpConfig, to, subject, body string) error
 	defer sc.Close()
 	offered, _ := sc.Extension("STARTTLS")
 	if c.tls == "starttls" && !offered {
-		return errors.New("smtp server does not offer STARTTLS (set smtpTLS to tls or none)")
+		return errors.New("smtp server does not offer STARTTLS (set smtpTLS to tls, none or auto)")
 	}
-	if offered && (c.tls == "starttls" || c.tls == "") {
+	if offered && (c.tls == "starttls" || c.tls == "auto") {
 		if err := sc.StartTLS(&tls.Config{ServerName: c.host}); err != nil {
 			return fmt.Errorf("smtp starttls: %w", err)
 		}

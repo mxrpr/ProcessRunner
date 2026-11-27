@@ -26,27 +26,30 @@ const (
 	maxAIErrorBody      = 500     // bytes of an error response shown in the step error
 )
 
-// aiConfig is the AI provider of a process. key is empty for an openai-style server without auth.
+// aiConfig is the AI provider a process runs with. key is empty for an openai-style server without auth.
 type aiConfig struct {
 	provider, model, baseURL, key string
 	fallback                      bool
 }
 
-// aiConfig returns the process's AI settings with the key from the secret bound to the base URL used.
-func (r *runner) aiConfig(ps map[string]string) (aiConfig, error) {
+// aiConfig returns the AI settings g runs with, with the key from the secret bound to the base URL used.
+func (r *runner) aiConfig(g *Graph) (aiConfig, error) {
+	ps, err := r.settings(g)
+	if err != nil {
+		return aiConfig{}, err
+	}
 	c := aiConfig{provider: cmp.Or(ps["aiProvider"], "claude"), model: ps["aiModel"], baseURL: ps["aiBaseURL"],
 		fallback: ps["aiFallback"] != "false"}
 	if c.provider == "claude" {
 		c.model = cmp.Or(c.model, defaultClaudeModel)
 		c.baseURL = cmp.Or(c.baseURL, claudeBaseURL)
 		if ps["aiSecret"] == "" {
-			return c, errors.New("the claude AI provider needs the process setting aiSecret (the API key)")
+			return c, errors.New("the claude AI provider needs the setting aiSecret (the API key)")
 		}
 	} else if c.baseURL == "" || c.model == "" {
-		return c, errors.New("the openai AI provider needs the process settings aiBaseURL and aiModel")
+		return c, errors.New("the openai AI provider needs the settings aiBaseURL and aiModel")
 	}
 	if name := ps["aiSecret"]; name != "" {
-		var err error
 		if c.key, err = r.secret(name, c.baseURL); err != nil {
 			return c, err
 		}
@@ -56,7 +59,7 @@ func (r *runner) aiConfig(ps map[string]string) (aiConfig, error) {
 
 // aiStep sends the system and prompt inputs and returns the reply and its key=value lines.
 func (r *runner) aiStep(g *Graph, n *Node, step *Step, in map[string]string) (map[string]string, map[string]string, error) {
-	cfg, err := r.aiConfig(g.Settings)
+	cfg, err := r.aiConfig(g)
 	if err != nil {
 		return nil, nil, err
 	}

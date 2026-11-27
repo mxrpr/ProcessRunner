@@ -3,6 +3,7 @@
 [Back to README](../README.md)
 
 - [Server](#server)
+- [Settings](#settings)
 - [Secrets](#secrets)
 - [Email: sending (SMTP)](#email-sending-smtp)
 - [Email: receiving (IMAP)](#email-receiving-imap)
@@ -11,10 +12,12 @@
 - [Timers / schedules](#timers--schedules)
 - [Logging](#logging)
 
-Most configuration is per process, in the editor's **Process settings**. To see them, click the empty canvas so
-nothing is selected. Each section (SMTP, IMAP, AI, Logging, Timer) is a card that opens on click.
-Passwords and API keys are never typed into a process. An admin stores them on the **Secrets** page, and
-the process settings only pick a secret by name.
+Mail, AI and logging are configured in two places with the same fields: for all processes on the admin page
+[**Settings**](#settings), and per process in the editor's **Process settings**, which override them. To see the
+process settings, click the empty canvas so nothing is selected. Each section (SMTP, IMAP, AI, Process log,
+Timer) is a card that opens on click; an empty field shows the global value as `default: ...`.
+Passwords and API keys are never typed into either. An admin stores them on the **Secrets** page, and
+the settings only pick a secret by name.
 
 ## Server
 
@@ -25,26 +28,58 @@ Environment variables, read at startup:
 | `ADDR` | `127.0.0.1:8080` (`./start.sh` and Docker: `0.0.0.0:8080`) | listen address |
 | `DATA_DIR` | `./data` (Docker: `/data`) | where processes, runs, data, logs, users and secrets are stored, see [Data directory and backup](#data-directory-and-backup) |
 | `STATIC_DIR` | `../frontend/dist/frontend/browser` | the built UI |
-| `LOG_LEVEL` | `info` | server log level: `debug`, `info`, `warn`, `error` |
-| `SMTP_HOST`, `SMTP_PORT` (25), `SMTP_FROM`, `SMTP_USER`, `SMTP_PASS` | | fallback mail server for processes without their own SMTP settings |
+| `SECRET_KEY` | the file `DATA_DIR/secret.key` | key that encrypts the secret values: the base64 text of 32 bytes (`openssl rand -base64 32`), see [Secrets](#secrets) |
+
+Everything else is in the database, on the [Settings](#settings) page.
+
+**`SMTP_*` and `LOG_LEVEL` of older versions** are imported once, on the first start of this version:
+`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` and `SMTP_FROM` become the global SMTP settings (with TLS `auto` and port
+25 by default, as before), `SMTP_PASS` becomes a secret named `smtp` (`smtp-2`... when the name is taken) bound
+to that host and port, and `LOG_LEVEL` becomes the server log level. The settings history shows the import as
+`env import`. A value the Settings page would refuse stops that start with an error, and nothing is imported.
+After the import these variables are not read any more: a start with one of them still set logs a warning
+naming it, so remove them.
 
 The server speaks plain HTTP. Passwords and session cookies are not encrypted on the network, so put a TLS
 reverse proxy (nginx, Caddy, Traefik) in front of it when it is reachable from other machines.
 
 ### Data directory and backup
 
-- `DATA_DIR/runner.db` (SQLite, mode 0600) holds processes with all their versions, their data, runs, users and
-  secrets. The files `runner.db-wal` and `runner.db-shm` next to it belong to it while the server runs.
+- `DATA_DIR/runner.db` (SQLite, mode 0600) holds processes with all their versions, their data, runs, users,
+  settings and secrets (values encrypted). The files `runner.db-wal` and `runner.db-shm` next to it belong to
+  it while the server runs.
+- `DATA_DIR/secret.key` (mode 0600) is the key of the secret values, unless `SECRET_KEY` is set, see
+  [Secrets](#secrets).
 - `DATA_DIR/logs/` holds the process logs as plain files, see [Logging](#logging).
 - **Backup:** while the server runs, use `sqlite3 runner.db ".backup backup.db"` or
   `sqlite3 runner.db "VACUUM INTO 'backup.db'"`. Do not copy `runner.db` itself while the server runs: a copy
   taken during a write can be broken or miss the newest changes. Copy `logs/` as it is.
+- **Back up `secret.key` too, and keep it apart from the database backup.** A backup of `runner.db` alone no
+  longer reveals the secret values, and cannot restore them either: without the key they are lost and must be
+  entered again.
 - **Import from older versions:** older versions stored JSON files (`processes/`, `pdata/`, `runs/`,
   `users.json`, `secrets.json`; a global `data.json` goes to every process without its own data). The first
   start imports all of them into `runner.db` in one step, logs the counts, and renames them to `*.migrated`.
   They are not read again, so delete them once you have checked the result. A file that cannot be read stops
   the start with an error naming it, and nothing is imported. An older server version does not read
   `runner.db`.
+
+## Settings
+
+Admin only. **Settings** in the sidebar holds the defaults of all processes, in the same fields as the process
+settings: **SMTP**, **IMAP**, **AI** and **Process log**, plus the **Server log** level. **Save** stores all
+of them; the **History** below lists every change (when, who, setting, old → new).
+
+A process overrides them per group, and a group is never mixed:
+
+- a process that sets its own SMTP **Host** uses only its own SMTP settings, and one without a host uses only
+  the global ones (the same for IMAP);
+- a process that sets an AI **Provider**, **Base URL** or **API key** uses only its own AI settings;
+- **Process log** fields fall back one by one.
+
+So an editor cannot point a process at another mail server and still get the global user and password. The
+editor shows a hint for this on each card, and `default: ...` in the fields that the global settings fill.
+Changes need no restart: they apply to the next mail or AI step, and for the process log to the next run.
 
 ## Secrets
 
@@ -60,15 +95,32 @@ Admin only. Open **Secrets** in the sidebar and add an entry with these fields:
   keeps them from sending an admin's password to their own server.
 - **Value:** the password or API key. It is never shown again, and only its name and host are listed.
 
+**Encryption.** The values are stored encrypted in `runner.db` (AES-256-GCM). The key is not in the database:
+
+- By default it is the file `DATA_DIR/secret.key` (mode 0600), created on the first start. **Back it up, apart
+  from the database**: whoever has both can read the secrets, and without the key the values are lost.
+- Or set the environment variable `SECRET_KEY` to the base64 text of 32 bytes (`openssl rand -base64 32`); then
+  no key file is written or read. Use this in Docker to keep the key outside the `/data` volume, and pass the
+  same value on every start. To move from the key file to `SECRET_KEY`, use the file's content as the value.
+- The server refuses to start when the database holds secrets and the key is missing or is not the one they
+  were encrypted with (it never makes a new key over existing secrets), and when `SECRET_KEY` or the key file is
+  not the base64 text of 32 bytes. Restore the key, or, if it is lost, delete the rows of the `secrets` table
+  (`sqlite3 runner.db "DELETE FROM secrets"`) and enter the secrets again.
+- The first start of this version encrypts the secrets stored by older versions. Older backups of `runner.db`,
+  and `secrets.json.migrated` of the JSON import, still hold them in plain text: delete or protect them.
+- Scripts (`run_bash_ps`, admins only) run as the server's user and could read the key file; `SECRET_KEY` is
+  removed from their environment.
+
 ## Email: sending (SMTP)
 
-Used by `send_mail` steps. In **Process settings → SMTP**:
+Used by `send_mail` steps. On the **Settings** page for all processes, or in **Process settings → SMTP** for one
+(see [Settings](#settings)):
 
 | Field | Example | Notes |
 |---|---|---|
-| Host | `smtp.gmail.com` | empty means the server-wide `SMTP_*` environment variables are used |
-| Port | `587` | default 587 (starttls), 465 (tls), 25 (none) |
-| TLS | `starttls` | `starttls` (required, default), `tls` (implicit TLS, port 465), `none` |
+| Host | `smtp.gmail.com` | in a process: empty means all global SMTP settings are used |
+| Port | `587` | default 587 (starttls), 465 (tls), 25 (none, auto) |
+| TLS | `starttls` | `starttls` (required, default), `tls` (implicit TLS, port 465), `none`, `auto` (STARTTLS when the server offers it, else plain: for a local relay; a password is still only sent over TLS or to localhost) |
 | User | `me@gmail.com` | |
 | Password | secret `gmail-app-password` | a secret bound to `smtp.gmail.com:587` |
 | From address | `me@gmail.com` | |
@@ -79,7 +131,8 @@ Gmail and Outlook need an *app password* when 2-step verification is on.
 
 ## Email: receiving (IMAP)
 
-Used by `receive_mail` steps. In **Process settings → IMAP**: host (e.g. `imap.gmail.com`), port (default 993 for
+Used by `receive_mail` steps. On the **Settings** page for all processes, or in **Process settings → IMAP** for
+one: host (e.g. `imap.gmail.com`), port (default 993 for
 `tls`, 143 for `starttls`/`none`), TLS (`tls` default, `starttls`, `none` only for localhost), user, and the
 password secret bound to `imap.gmail.com:993`.
 
@@ -94,7 +147,7 @@ arrives before the timeout.
 
 ## AI
 
-Used by `ai_prompt` steps. In **Process settings → AI**:
+Used by `ai_prompt` steps. On the **Settings** page for all processes, or in **Process settings → AI** for one:
 
 | Provider | Model | Base URL | API key |
 |---|---|---|---|
@@ -186,8 +239,9 @@ Skipped runs are logged at warn in the server log, with the reason.
 
 ## Logging
 
-- **Server log:** `LOG_LEVEL` (see [Server](#server)). With `./start.sh` it goes to `backend/data/server.log`; in Docker, see
-  `docker logs`.
-- **Process log:** **Process settings → Logging** has **Enable process log** (on by default) and **Level** (`info`
-  by default; `debug` adds every step's inputs and outputs). View it in the editor's **Log** tab. The files are
+- **Server log:** **Settings → Server log → Level** (`info` by default); a change applies at once. With
+  `./start.sh` it goes to `backend/data/server.log`; in Docker, see `docker logs`.
+- **Process log:** **Process log** on the **Settings** page (for all processes) and in the **Process settings**
+  (for one) has **Write the process log** (`true` by default) and **Level** (`info` by default; `debug` adds
+  every step's inputs and outputs). View it in the editor's **Log** tab. The files are
   `DATA_DIR/logs/<processId>.log`, rotated at 5 MiB.

@@ -271,6 +271,16 @@ func TestEngineIOSecretNotLeakedThroughInputs(t *testing.T) {
 	}
 }
 
+func TestScriptEnvHidesKeys(t *testing.T) {
+	t.Setenv("SECRET_KEY", "key-in-env")
+	t.Setenv("SMTP_PASS", "pass-in-env")
+	t.Setenv("KEPT_VAR", "kept")
+	env := strings.Join(scriptEnv(nil, nil), "\n")
+	if strings.Contains(env, "key-in-env") || strings.Contains(env, "pass-in-env") || !strings.Contains(env, "KEPT_VAR=kept") {
+		t.Errorf("env = %s", env)
+	}
+}
+
 func TestScriptEnvInputOverridesData(t *testing.T) {
 	env := scriptEnv(map[string]string{"a-b": "data", "c": "3"}, map[string]string{"a_b": "input"})
 	got := map[string]bool{}

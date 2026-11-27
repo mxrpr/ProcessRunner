@@ -188,7 +188,7 @@ func TestSendMailProcessSettings(t *testing.T) {
 	port, got := fakeSMTP(t)
 	s := newStore(t, nil)
 	putSecret(t, s, "mail", "smtp-pw-123", "127.0.0.1:"+port)
-	t.Setenv("SMTP_HOST", "192.0.2.1") // unreachable: the process settings must win
+	setGlobal(t, s, map[string]string{"smtpHost": "192.0.2.1", "smtpFrom": "global@x.y"}) // unreachable: the process settings must win
 	settings := []string{`r:smtpHost="127.0.0.1"`, `r:smtpPort="` + port + `"`, `r:smtpTLS="none"`,
 		`r:smtpUser="bob"`, `r:smtpSecret="mail"`, `r:smtpFrom="me@x.y"`}
 	run, data := mustRun(t, s, mailXML(settings...))
@@ -210,21 +210,6 @@ func TestSendMailProcessSettings(t *testing.T) {
 	run, _ = mustRun(t, s, mailXML(settings[0], settings[1], settings[5]))
 	if run.Status != "failed" || !strings.Contains(run.Error, "does not offer STARTTLS") {
 		t.Errorf("starttls required: %+v", run)
-	}
-}
-
-func TestSendMailEnvFallback(t *testing.T) {
-	port, got := fakeSMTP(t)
-	t.Setenv("SMTP_HOST", "127.0.0.1")
-	t.Setenv("SMTP_PORT", port)
-	t.Setenv("SMTP_FROM", "env@x.y")
-	t.Setenv("SMTP_USER", "")
-	run, _ := mustRun(t, newStore(t, nil), mailXML())
-	if run.Status != "ok" {
-		t.Fatalf("run = %+v", run)
-	}
-	if log := <-got; !strings.Contains(log, "MAIL FROM:<env@x.y>") || strings.Contains(log, "AUTH") {
-		t.Errorf("transcript:\n%s", log)
 	}
 }
 

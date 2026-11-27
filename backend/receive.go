@@ -39,11 +39,15 @@ func intAttr(attrs map[string]string, k string, def int) int {
 
 type imapConfig struct{ host, port, user, pass, tls string }
 
-// imapConfig returns the process's IMAP settings with the password from the secret bound to host:port.
-func (r *runner) imapConfig(ps map[string]string) (imapConfig, error) {
+// imapConfig returns the IMAP settings g runs with, with the password from the secret bound to host:port.
+func (r *runner) imapConfig(g *Graph) (imapConfig, error) {
+	ps, err := r.settings(g)
+	if err != nil {
+		return imapConfig{}, err
+	}
 	c := imapConfig{host: ps["imapHost"], port: ps["imapPort"], user: ps["imapUser"], tls: cmp.Or(ps["imapTLS"], "tls")}
 	if c.host == "" || c.user == "" || ps["imapSecret"] == "" {
-		return c, errors.New("receive_mail needs the process settings imapHost, imapUser and imapSecret")
+		return c, errors.New("receive_mail needs the settings imapHost, imapUser and imapSecret")
 	}
 	// Same rule as SMTP's PlainAuth: no password in clear text over the network.
 	if ip := net.ParseIP(c.host); c.tls == "none" && c.host != "localhost" && (ip == nil || !ip.IsLoopback()) {
@@ -52,14 +56,13 @@ func (r *runner) imapConfig(ps map[string]string) (imapConfig, error) {
 	if c.port == "" {
 		c.port = map[string]string{"tls": "993", "starttls": "143", "none": "143"}[c.tls]
 	}
-	var err error
 	c.pass, err = r.secret(ps["imapSecret"], net.JoinHostPort(c.host, c.port))
 	return c, err
 }
 
 // receiveMailStep waits for a mail matching the from and subject inputs and returns its fields.
 func (r *runner) receiveMailStep(g *Graph, n *Node, step *Step, in map[string]string) (map[string]string, error) {
-	cfg, err := r.imapConfig(g.Settings)
+	cfg, err := r.imapConfig(g)
 	if err != nil {
 		return nil, err
 	}

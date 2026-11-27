@@ -16,8 +16,8 @@ const maxLogStderr = 1 << 10 // bytes of run_bash_ps stderr in a process log war
 
 var logLevels = map[string]slog.Level{"debug": slog.LevelDebug, "info": slog.LevelInfo, "warn": slog.LevelWarn, "error": slog.LevelError}
 
-// processLogger returns the logger of process id for one run, as set by its logEnabled and logLevel
-// settings (validated by parseBPMN). Every line carries run=<runID>.
+// processLogger returns the logger of process id for one run, as set by the logEnabled and logLevel
+// of settings (the process's merged with the global ones, both validated when saved). Every line carries run=<runID>.
 func processLogger(s *Store, id, runID string, settings map[string]string) *slog.Logger {
 	if settings["logEnabled"] == "false" {
 		return slog.New(slog.DiscardHandler)

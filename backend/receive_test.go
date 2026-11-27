@@ -164,9 +164,9 @@ func TestReceiveMailSettingsErrors(t *testing.T) {
 		return withSettings(doc(start, task, stop, flow("start", "r"), flow("r", "stop")), settings...)
 	}
 	for want, x := range map[string]string{
-		"needs the process settings imapHost": xml(`r:imapUser="bob"`, `r:imapSecret="imap"`),
-		"only allowed for localhost":          xml(`r:imapHost="mail.x"`, `r:imapUser="bob"`, `r:imapSecret="imap"`, `r:imapTLS="none"`),
-		"not to mail.x:993":                   xml(`r:imapHost="mail.x"`, `r:imapUser="bob"`, `r:imapSecret="imap"`),
+		"needs the settings imapHost": xml(`r:imapUser="bob"`, `r:imapSecret="imap"`),
+		"only allowed for localhost":  xml(`r:imapHost="mail.x"`, `r:imapUser="bob"`, `r:imapSecret="imap"`, `r:imapTLS="none"`),
+		"not to mail.x:993":           xml(`r:imapHost="mail.x"`, `r:imapUser="bob"`, `r:imapSecret="imap"`),
 	} {
 		if run, _ := mustRun(t, s, x); run.Status != "failed" || !strings.Contains(run.Error, want) {
 			t.Errorf("want %q: run = %+v", want, run)

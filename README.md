@@ -55,9 +55,10 @@ What else is included:
   restores it; a deleted process can be undeleted by an admin.
 - **Logs:** the server log, plus one log file per process with an on/off switch and a level setting.
 - **Users and roles:** `viewer` (read only), `editor` (edit and run, but no script steps), `admin` (everything,
-  including script steps, users and secrets).
-- **Secrets:** passwords and API keys are stored only on the server. Each one is tied to the host it may be
-  sent to, and the values never appear in logs or data.
+  including script steps, users, secrets and settings).
+- **Secrets:** passwords and API keys are stored only on the server, encrypted. Each one is tied to the host it
+  may be sent to, and the values never appear in logs or data.
+- **Settings:** mail, AI and log defaults for all processes on one admin page; a process can override them.
 
 Architecture:
 
@@ -65,7 +66,7 @@ Architecture:
 - `frontend/`: Angular UI with the [bpmn-js](https://bpmn.io) modeler. The server serves the built UI too.
 
 Everything is stored in one SQLite file, `DATA_DIR/runner.db` (no database server); process logs are plain files,
-see [Data directory and backup](docs/configuration.md#data-directory-and-backup). A run executes inside the HTTP request that
+and the key of the secret values is `DATA_DIR/secret.key`, see [Data directory and backup](docs/configuration.md#data-directory-and-backup). A run executes inside the HTTP request that
 started it; a scheduled run (timer start) runs in the background.
 
 ## Installation from source
@@ -111,8 +112,10 @@ docker run -d --name process-runner -p 8080:8080 -v process-runner-data:/data pr
 docker logs process-runner 2>&1 | grep 'Created user'     # the first admin password
 ```
 
-Then open `http://<host>:8080`. Pass configuration with `-e`, for example
-`-e LOG_LEVEL=debug -e SMTP_HOST=mail.example.com` (see [Server](docs/configuration.md#server)). To update, rebuild the image,
+Then open `http://<host>:8080`. The mail server, the AI provider and the log levels are set on the **Settings**
+page, not with `-e`. To keep the key of the secret values outside the volume, pass it with
+`-e SECRET_KEY="$(openssl rand -base64 32)"` (the same value on every start), see
+[Secrets](docs/configuration.md#secrets) and [Server](docs/configuration.md#server). To update, rebuild the image,
 then `docker rm -f process-runner` and run it again with the same volume.
 
 Things to know when running in Docker:
@@ -127,8 +130,10 @@ Things to know when running in Docker:
 
 The full guide is in [docs/configuration.md](docs/configuration.md):
 
-- [Server](docs/configuration.md#server): environment variables (`ADDR`, `DATA_DIR`, `LOG_LEVEL`, `SMTP_*`), TLS proxy
-- [Secrets](docs/configuration.md#secrets): storing passwords and API keys, bound to a host
+- [Server](docs/configuration.md#server): environment variables (`ADDR`, `DATA_DIR`, `SECRET_KEY`), TLS proxy,
+  backup
+- [Settings](docs/configuration.md#settings): global defaults for all processes, and the server log level
+- [Secrets](docs/configuration.md#secrets): storing passwords and API keys, bound to a host; encryption and its key
 - [Email: sending (SMTP)](docs/configuration.md#email-sending-smtp): settings for `send_mail`
 - [Email: receiving (IMAP)](docs/configuration.md#email-receiving-imap): settings for `receive_mail`
 - [AI](docs/configuration.md#ai): Claude, OpenAI and local models (Ollama, LM Studio) for `ai_prompt`
@@ -184,7 +189,7 @@ the backend and frontend steps for a new element, and the security rules.
 - `viewer`: read only.
 - `editor`: edit processes and their data, run processes without a `run_bash_ps` step (also none in a process
   called through `call_process` or `for_each`).
-- `admin`: everything, including saving and running processes with `run_bash_ps`, and managing users and secrets.
+- `admin`: everything, including saving and running processes with `run_bash_ps`, and managing users, secrets and settings.
 
 `send_mail`, `receive_mail`, `ai_prompt`, `http_request`, `set_data`, `transform`, `wait` and `switch` have no role
 restriction beyond `editor`. A scheduled run has the current role of the user who last saved the process, see
@@ -361,13 +366,26 @@ the new form), so it runs as before:
 ### Process settings
 
 Runner attributes on the `bpmn:process` element. In the editor they show when nothing is selected.
-A called process uses its own settings. Enum values, ports, `aiBaseURL` and that the named secrets exist
-are checked on save.
+Enum values, ports, `aiBaseURL` and that the named secrets exist are checked on save.
+
+They override the global [settings](#settings-api), which have the same names. The merge is done when a step
+needs a setting, per group, and a group is never mixed:
+
+| Group | The process's own settings are used, whole, when it sets | Otherwise |
+|---|---|---|
+| SMTP (`smtp*`) | `smtpHost` | all global `smtp*` settings |
+| IMAP (`imap*`) | `imapHost` | all global `imap*` settings |
+| AI (`ai*`) | `aiProvider`, `aiBaseURL` or `aiSecret` | all global `ai*` settings |
+| `logEnabled`, `logLevel` | each one by itself | the global one, then the built-in default |
+
+So a process with its own `smtpHost` never gets the global `smtpUser` or `smtpSecret`, and its other `smtp*`
+settings count only together with `smtpHost` (an `aiModel` alone is ignored the same way). A secret is still
+only sent to the host it is bound to. A called process uses its own settings and the global ones, not the caller's.
 
 | Setting | Values |
 |---|---|
-| `smtpHost`, `smtpPort`, `smtpUser`, `smtpSecret`, `smtpFrom` | mail server for `send_mail`; without `smtpHost` the `SMTP_*` env vars are used |
-| `smtpTLS` | `starttls` (default, required), `tls` (implicit TLS), `none`; default port 587, 465, 25 |
+| `smtpHost`, `smtpPort`, `smtpUser`, `smtpSecret`, `smtpFrom` | mail server for `send_mail` |
+| `smtpTLS` | `starttls` (default, required), `tls` (implicit TLS), `none`, `auto` (STARTTLS when the server offers it); default port 587, 465, 25, 25 |
 | `imapHost`, `imapPort`, `imapUser`, `imapSecret` | mailbox for `receive_mail`; host, user and secret are required |
 | `imapTLS` | `tls` (default), `starttls`, `none` (localhost only); default port 993, 143, 143 |
 | `aiProvider` | `claude` (default) or `openai` |
@@ -391,11 +409,13 @@ AI providers:
 ### Logs
 
 The server log goes to stderr (`./start.sh` appends it to `backend/data/server.log`) as `log/slog` text lines
-(`time=... level=INFO msg=... key=value`), from level `LOG_LEVEL` up: startup, every API request (method, path,
+(`time=... level=INFO msg=... key=value`), from the level of the setting `serverLogLevel` up (default `info`;
+a change on the Settings page applies at once): startup, every API request (method, path,
 status, duration, user; 403 at warn; static files only at debug), logins (failures at warn; never the password),
 run start and finish, and internal errors. The first-start admin password line goes to stdout as before.
 
-Each process also has its own log, `DATA_DIR/logs/<processId>.log` (mode 0600), at its `logLevel`. Every line
+Each process also has its own log, `DATA_DIR/logs/<processId>.log` (mode 0600), at its `logLevel` (its own, else
+the global one). Every line
 has `run=<runId>`; step lines also have `node=` (with the call prefix, as in the run log) and `type=`.
 
 - `debug`: step start, step end with its inputs, outputs and duration (a step's inputs are only known once it
@@ -451,6 +471,21 @@ runs, schedule, `call_process`/`for_each`, data, log), but its versions, data, l
 Admins see deleted processes on the Processes page: `GET /api/processes/deleted` gives `[{id, name, deletedAt}]`,
 `POST /api/processes/{id}/undelete` brings one back with everything it had.
 
+### Settings (API)
+
+The global settings are a flat JSON object of setting name to value; a setting that is not set is missing.
+The names are those of the [process settings](#process-settings) without `timerEnabled`, plus `serverLogLevel`
+(`debug`, `info` (default), `warn`, `error`). Secrets are named, never stored here.
+
+- `GET /api/settings` (editor): the settings; the editor shows them as the defaults of empty process settings.
+- `PUT /api/settings` (admin): replaces all of them with the body (a missing or empty setting is unset) and
+  returns them as stored. Values are checked like process settings, and at most 500 bytes without control
+  characters; an unknown name, or a secret that does not exist, is a 400.
+- `GET /api/settings/history` (admin): the newest 200 changes, newest first, as
+  `[{changedAt, changedBy, key, oldValue, newValue}]` (`""` = not set). Every change is recorded with its save;
+  `changedBy` is `env import` for the one-time import of the old environment variables, see
+  [Server](docs/configuration.md#server).
+
 ### Secrets (API)
 
 Admins manage secrets on the Secrets page (`PUT`/`DELETE /api/secrets/{name}`, body `{value,host}`);
@@ -461,4 +496,6 @@ Editors can change process settings, so the engine uses a secret only when the p
 host:port, base URL or request origin matches the binding exactly; otherwise the step fails. That the secrets
 named in the process settings and in `http_request` steps exist is checked on save. Secret values never go into
 run logs, errors, data or script env vars: any value used in a run is replaced by `[secret]` in step
-inputs, outputs, errors and data writes.
+inputs, outputs, errors and data writes. In `runner.db` the values are encrypted (AES-256-GCM, stored as
+`v1:` + base64 of nonce and ciphertext, the secret's name authenticated with it); the key is `SECRET_KEY` or
+`DATA_DIR/secret.key`, see [Secrets](docs/configuration.md#secrets).

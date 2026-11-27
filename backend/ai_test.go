@@ -116,7 +116,7 @@ func TestAIClaudeErrors(t *testing.T) {
 		}
 	}
 	run, _ := mustRun(t, newStore(t, nil), aiXML(`<bpmn:serviceTask id="a" r:kind="ai" r:prompt="hi" r:outputVar="o"/>`))
-	if run.Status != "failed" || !strings.Contains(run.Error, "needs the process setting aiSecret") {
+	if run.Status != "failed" || !strings.Contains(run.Error, "needs the setting aiSecret") {
 		t.Errorf("no key: %+v", run)
 	}
 }
@@ -160,7 +160,7 @@ func TestAIOpenAIErrorIsScrubbed(t *testing.T) {
 		t.Errorf("run log holds the key: %s", j)
 	}
 	run, _ = mustRun(t, s, aiXML(aiTask, `r:aiProvider="openai"`, `r:aiBaseURL="`+api.URL+`"`))
-	if run.Status != "failed" || !strings.Contains(run.Error, "needs the process settings aiBaseURL and aiModel") {
+	if run.Status != "failed" || !strings.Contains(run.Error, "needs the settings aiBaseURL and aiModel") {
 		t.Errorf("no model: %+v", run)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -40,32 +39,24 @@ func env(k, def string) string {
 	return def
 }
 
-// parseLogLevel reads LOG_LEVEL.
-func parseLogLevel(s string) (slog.Level, error) {
-	l, ok := logLevels[s]
-	if !ok {
-		return 0, fmt.Errorf("LOG_LEVEL must be debug, info, warn or error, not %q", s)
-	}
-	return l, nil
-}
-
 func fatal(msg string, err error) {
 	slog.Error(msg, "err", err)
 	os.Exit(1)
 }
 
 func main() {
-	level, err := parseLogLevel(env("LOG_LEVEL", "info"))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+	// Info until the settings are read: the level (serverLogLevel) is in the database.
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: serverLevel})))
 	dataDir := env("DATA_DIR", "./data")
 	store, err := NewStore(dataDir)
 	if err != nil {
 		fatal("open data dir", err)
 	}
+	settings, err := store.LoadSettings()
+	if err != nil {
+		fatal("load settings", err)
+	}
+	applyServerLogLevel(settings)
 	auth, err := NewAuth(store)
 	if err != nil {
 		fatal("load users", err)
@@ -97,7 +88,7 @@ func main() {
 			slog.Warn("shutdown: requests were still open", "err", err)
 		}
 	}()
-	slog.Info("listening", "addr", "http://"+addr, "dataDir", dataDir, "level", level)
+	slog.Info("listening", "addr", "http://"+addr, "dataDir", dataDir, "level", serverLevel.Level())
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		fatal("server stopped", err)
 	}
@@ -168,6 +159,9 @@ func routes(s *Store, a *Auth, sched *scheduler, staticDir string) http.Handler 
 	mux.HandleFunc("GET /api/secrets", a.require("editor", h.listSecrets))
 	mux.HandleFunc("PUT /api/secrets/{name}", a.require("admin", h.putSecret))
 	mux.HandleFunc("DELETE /api/secrets/{name}", a.require("admin", h.deleteSecret))
+	mux.HandleFunc("GET /api/settings", a.require("editor", h.getSettings))
+	mux.HandleFunc("PUT /api/settings", a.require("admin", h.putSettings))
+	mux.HandleFunc("GET /api/settings/history", a.require("admin", h.settingsHistory))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { httpError(w, http.StatusNotFound, "no such API route") })
 	mux.Handle("/", spa(staticDir))
 	return logRequests(mux)
@@ -329,18 +323,8 @@ func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, s
 			return p, "", false
 		}
 	}
-	if names := g.Secrets(); len(names) > 0 {
-		secrets, err := h.s.LoadSecrets()
-		if err != nil {
-			internalError(w, err)
-			return p, "", false
-		}
-		for _, name := range names {
-			if _, ok := secrets[name]; !ok {
-				httpError(w, http.StatusBadRequest, "secret "+name+" does not exist")
-				return p, "", false
-			}
-		}
+	if !h.secretsExist(w, g.Secrets()) {
+		return p, "", false
 	}
 	// Only direct scripts count here; scripts reached through call_process or for_each are checked when the
 	// process runs.
@@ -349,6 +333,25 @@ func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, s
 		return p, "", false
 	}
 	return p, strings.TrimSpace(in.Note), true
+}
+
+// secretsExist answers 400 and returns false when one of the named secrets does not exist.
+func (h *api) secretsExist(w http.ResponseWriter, names []string) bool {
+	if len(names) == 0 {
+		return true
+	}
+	secrets, err := h.s.LoadSecrets()
+	if err != nil {
+		internalError(w, err)
+		return false
+	}
+	for _, name := range names {
+		if _, ok := secrets[name]; !ok {
+			httpError(w, http.StatusBadRequest, "secret "+name+" does not exist")
+			return false
+		}
+	}
+	return true
 }
 
 // reachesScript reports whether g, or a process it reaches through call_process or for_each, has a
@@ -647,21 +650,29 @@ func (h *api) putSecret(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	if err := checkSecret(name, in); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.s.PutSecret(name, in); err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"name": name, "host": in.Host})
+}
+
+// checkSecret checks the name, value and host of a secret before it is stored.
+func checkSecret(name string, in Secret) error {
 	badChar := func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }
 	switch {
 	case !keyRe.MatchString(name):
-		httpError(w, http.StatusBadRequest, "name must be 1-64 characters of A-Z a-z 0-9 _ . -")
+		return errors.New("name must be 1-64 characters of A-Z a-z 0-9 _ . -")
 	case in.Value == "" || len(in.Value) > maxSecretLen || strings.ContainsRune(in.Value, 0):
-		httpError(w, http.StatusBadRequest, "value must be 1 to 8192 bytes without NUL")
+		return errors.New("value must be 1 to 8192 bytes without NUL")
 	case in.Host == "" || len(in.Host) > maxSecretHostLen || strings.IndexFunc(in.Host, badChar) >= 0:
-		httpError(w, http.StatusBadRequest, "host must be a host:port or base URL of 1 to 500 bytes without spaces")
-	default:
-		if err := h.s.PutSecret(name, in); err != nil {
-			internalError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"name": name, "host": in.Host})
+		return errors.New("host must be a host:port or base URL of 1 to 500 bytes without spaces")
 	}
+	return nil
 }
 
 func (h *api) deleteSecret(w http.ResponseWriter, r *http.Request) {

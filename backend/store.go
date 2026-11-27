@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/cipher"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -59,11 +60,13 @@ type DeletedProcess struct {
 }
 
 // Store keeps everything in one SQLite database (DATA_DIR/runner.db), except the process logs, which are
-// files under DATA_DIR/logs, and the list of active runs, which is in memory.
+// files under DATA_DIR/logs, the key of the secret values (SECRET_KEY or DATA_DIR/secret.key), and the list
+// of active runs, which is in memory.
 type Store struct {
 	dir    string
 	db     *sql.DB
-	logMu  sync.Mutex // logs/*.log append and rotation, shared by all runs
+	aead   cipher.AEAD // encrypts the secret values, see initSecrets
+	logMu  sync.Mutex  // logs/*.log append and rotation, shared by all runs
 	active activeRuns
 	// procGen counts process creates, updates and deletes, so the scheduler knows when to read them again.
 	procGen atomic.Int64
@@ -138,6 +141,22 @@ ALTER TABLE processes ADD COLUMN deleted_at TEXT;
 INSERT INTO process_versions(process_id, version, name, xml, saved_by, saved_at, note)
 	SELECT id, 1, name, xml, saved_by, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), '' FROM processes;
 UPDATE processes SET current_version = 1;
+`, `
+-- The global settings (see globalSettings); a key that is not set has no row. Secrets are named, never stored here.
+CREATE TABLE settings(
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+-- Every change of a setting, written in the transaction of the change; rows are only ever added.
+-- shortcut: kept forever (no retention); add a cleanup when the table gets large.
+CREATE TABLE settings_history(
+	id         INTEGER PRIMARY KEY,
+	changed_at TEXT NOT NULL, -- RFC 3339, UTC
+	changed_by TEXT NOT NULL,
+	key        TEXT NOT NULL,
+	old_value  TEXT NOT NULL, -- '' when the key was not set
+	new_value  TEXT NOT NULL  -- '' when the key was unset
+) STRICT;
 `}
 
 func NewStore(dir string) (*Store, error) {
@@ -149,9 +168,12 @@ func NewStore(dir string) (*Store, error) {
 		return nil, fmt.Errorf("open runner.db: %w", err)
 	}
 	s := &Store{dir: dir, db: db}
-	if err := s.importJSON(); err != nil {
-		db.Close()
-		return nil, err
+	// In this order: both imports store secrets, which needs the key.
+	for _, step := range []func() error{s.initSecrets, s.importJSON, s.importEnv} {
+		if err := step(); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -174,9 +196,10 @@ func openDB(path string) (*sql.DB, error) {
 	// synchronous=FULL syncs every commit, as the JSON files were: the import renames the old files only
 	// after its commit, so a power loss must not undo that commit. WAL lets a backup read while runs write.
 	// busy_timeout and immediate transactions make a write wait for another program's lock (sqlite3 .backup)
-	// instead of failing with SQLITE_BUSY.
+	// instead of failing with SQLITE_BUSY. secure_delete overwrites what a delete or update frees, so a
+	// replaced secret value (and the plaintext one of older versions) does not stay in the file.
 	q := url.Values{
-		"_pragma": {"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)", "foreign_keys(1)"},
+		"_pragma": {"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)", "foreign_keys(1)", "secure_delete(1)"},
 		"_txlock": {"immediate"},
 	}
 	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}).String())
@@ -347,7 +370,7 @@ func (s *Store) importTx(tx *sql.Tx) ([]any, error) {
 		return nil, err
 	}
 	for name, sec := range secrets {
-		if _, err := tx.Exec(`INSERT INTO secrets(name, value, host) VALUES(?, ?, ?)`, name, sec.Value, sec.Host); err != nil {
+		if _, err := tx.Exec(`INSERT INTO secrets(name, value, host) VALUES(?, ?, ?)`, name, s.seal(name, sec.Value), sec.Host); err != nil {
 			return nil, fmt.Errorf("secret %q of secrets.json: %w", name, err)
 		}
 	}
@@ -806,6 +829,7 @@ func (s *Store) SaveUsers(u []User) error {
 	})
 }
 
+// LoadSecrets returns every secret with its decrypted value.
 func (s *Store) LoadSecrets() (map[string]Secret, error) {
 	rows, err := s.db.Query(`SELECT name, value, host FROM secrets`)
 	if err != nil {
@@ -819,15 +843,18 @@ func (s *Store) LoadSecrets() (map[string]Secret, error) {
 		if err := rows.Scan(&name, &sec.Value, &sec.Host); err != nil {
 			return nil, err
 		}
+		if sec.Value, err = s.open(name, sec.Value); err != nil {
+			return nil, err
+		}
 		m[name] = sec
 	}
 	return m, rows.Err()
 }
 
-// PutSecret adds or replaces one secret; the name is validated by the API layer.
+// PutSecret adds or replaces one secret, its value encrypted; the name is validated by the API layer.
 func (s *Store) PutSecret(name string, sec Secret) error {
 	_, err := s.db.Exec(`INSERT INTO secrets(name, value, host) VALUES(?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET value = excluded.value, host = excluded.host`, name, sec.Value, sec.Host)
+		ON CONFLICT(name) DO UPDATE SET value = excluded.value, host = excluded.host`, name, s.seal(name, sec.Value), sec.Host)
 	return err
 }
 

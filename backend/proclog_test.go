@@ -301,16 +301,3 @@ func TestSystemLogRequests(t *testing.T) {
 		}
 	}
 }
-
-func TestParseLogLevel(t *testing.T) {
-	for in, want := range map[string]slog.Level{"debug": slog.LevelDebug, "info": slog.LevelInfo, "warn": slog.LevelWarn, "error": slog.LevelError} {
-		if got, err := parseLogLevel(in); err != nil || got != want {
-			t.Errorf("%s: %v %v", in, got, err)
-		}
-	}
-	for _, in := range []string{"verbose", "INFO", "", "info "} {
-		if _, err := parseLogLevel(in); err == nil || !strings.Contains(err.Error(), "LOG_LEVEL must be debug, info, warn or error") {
-			t.Errorf("%q: err = %v", in, err)
-		}
-	}
-}

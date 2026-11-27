@@ -17,8 +17,9 @@ import { firstValueFrom } from 'rxjs';
 // with bpmn:ScriptTask#script, bpmn:Assignment#from and bpmn:Expression#body (a timer's timeCycle), which moddle
 // rejects. Undeclared namespaced attributes live in $attrs, where the conversion on load reads them.
 import runnerModdle from '../../assets/runner-moddle.json';
-import { Api, errorText, ProcessSummary, ProcessVersion, SecretInfo } from '../api';
+import { Api, errorText, ProcessSummary, ProcessVersion, SecretInfo, Settings } from '../api';
 import { relativeTime } from '../format';
+import { globalDefault, PROCESS_SETTINGS, SettingField, SettingSection } from '../setting-fields';
 import { STYLES } from './element-style';
 import { gridLinesModule } from './grid-lines';
 import { IoPanel } from './io-panel';
@@ -72,78 +73,6 @@ const TRANSFORM_ARGS: Record<string, string[]> = {
   split: ['Separator', 'Index (0 = first part)'],
   replace: ['Find', 'Replace with (empty = remove)'],
 };
-
-interface SettingField {
-  name: string;
-  label: string;
-  /** A select; the first option is the backend's default. */
-  options?: string[];
-  /** A select of the secrets from GET /api/secrets. */
-  secret?: boolean;
-  /** A checkbox, on or off by default; the default removes the attribute, the other state writes "false" or "true". */
-  checkbox?: 'on' | 'off';
-  number?: boolean;
-  placeholder?: string;
-  /** Shown only for this AI provider. */
-  provider?: 'claude' | 'openai';
-}
-
-/** Runner attributes of the root bpmn:process, read by the backend (see README "Process settings"). */
-const SETTINGS: { title: string; fields: SettingField[] }[] = [
-  {
-    title: 'SMTP (send_mail; no host = server config)',
-    fields: [
-      { name: 'smtpHost', label: 'Host' },
-      { name: 'smtpPort', label: 'Port', number: true, placeholder: '587 / 465 / 25 by TLS' },
-      { name: 'smtpTLS', label: 'TLS', options: ['starttls', 'tls', 'none'] },
-      { name: 'smtpUser', label: 'User' },
-      { name: 'smtpSecret', label: 'Password', secret: true },
-      { name: 'smtpFrom', label: 'From address' },
-    ],
-  },
-  {
-    title: 'IMAP (receive_mail)',
-    fields: [
-      { name: 'imapHost', label: 'Host' },
-      { name: 'imapPort', label: 'Port', number: true, placeholder: '993 / 143 by TLS' },
-      { name: 'imapTLS', label: 'TLS', options: ['tls', 'starttls', 'none'] },
-      { name: 'imapUser', label: 'User' },
-      { name: 'imapSecret', label: 'Password', secret: true },
-    ],
-  },
-  {
-    title: 'AI (ai_prompt)',
-    fields: [
-      { name: 'aiProvider', label: 'Provider', options: ['claude', 'openai'] },
-      { name: 'aiModel', label: 'Model', placeholder: 'claude-opus-5-5', provider: 'claude' },
-      { name: 'aiModel', label: 'Model', placeholder: 'e.g. llama3', provider: 'openai' },
-      {
-        name: 'aiBaseURL',
-        label: 'Base URL',
-        placeholder: 'http://localhost:11434/v1',
-        provider: 'openai',
-      },
-      { name: 'aiSecret', label: 'API key (optional for local models)', secret: true },
-      {
-        name: 'aiFallback',
-        label: 'Server-side refusal fallback',
-        options: ['true', 'false'],
-        provider: 'claude',
-      },
-    ],
-  },
-  {
-    title: 'Logging',
-    fields: [
-      { name: 'logEnabled', label: 'Enable process log', checkbox: 'on' },
-      { name: 'logLevel', label: 'Level', options: ['info', 'debug', 'warn', 'error'] },
-    ],
-  },
-  {
-    title: 'Timer (timer start event)',
-    fields: [{ name: 'timerEnabled', label: 'Enable schedule', checkbox: 'off' }],
-  },
-];
 
 /** The element whose runner:* attributes the panel edits. */
 interface Target {
@@ -436,6 +365,9 @@ interface FlowSelection extends Target {
           @for (section of settings; track section.title) {
             <details class="settings-card" [open]="hasValue(ps, section.fields)">
               <summary class="settings-card-title">{{ section.title }}</summary>
+              @if (section.hint) {
+                <p class="hint io-hint">{{ section.hint }}</p>
+              }
               @for (f of section.fields; track $index) {
                 @if (f.checkbox) {
                   <label class="check">
@@ -447,13 +379,13 @@ interface FlowSelection extends Target {
                     />
                     {{ f.label }}
                   </label>
-                } @else if (!f.provider || f.provider === provider(ps)) {
+                } @else if (!f.provider || f.provider === provider(ps, section)) {
                   <label>
                     {{ f.label }}
                     @if (f.options) {
                       <select (change)="update(ps, f.name, $event)" [disabled]="!api.canEdit()">
                         <option value="" [selected]="!value(ps, f.name)">
-                          (default: {{ f.options[0] }})
+                          (default: {{ globalOf(ps, section, f) || f.options[0] }})
                         </option>
                         @for (o of f.options; track o) {
                           <option [value]="o" [selected]="o === value(ps, f.name)">{{ o }}</option>
@@ -461,7 +393,13 @@ interface FlowSelection extends Target {
                       </select>
                     } @else if (f.secret) {
                       <select (change)="update(ps, f.name, $event)" [disabled]="!api.canEdit()">
-                        <option value="" [selected]="!value(ps, f.name)">(none)</option>
+                        <option value="" [selected]="!value(ps, f.name)">
+                          @if (globalOf(ps, section, f); as name) {
+                            (default: {{ name }})
+                          } @else {
+                            (none)
+                          }
+                        </option>
                         @if (unknownSecret(ps, f.name); as name) {
                           <option [value]="name" selected>{{ name }}</option>
                         }
@@ -474,7 +412,7 @@ interface FlowSelection extends Target {
                     } @else {
                       <input
                         [type]="f.number ? 'number' : 'text'"
-                        [placeholder]="f.placeholder ?? ''"
+                        [placeholder]="placeholder(ps, section, f)"
                         [value]="value(ps, f.name)"
                         (change)="update(ps, f.name, $event)"
                         [disabled]="!api.canEdit()"
@@ -509,7 +447,7 @@ export class Editor implements AfterViewInit, OnDestroy {
   protected placeholders = PLACEHOLDERS;
   protected transformOps = Object.keys(TRANSFORM_ARGS);
   protected hasParams = hasParams;
-  protected settings = SETTINGS;
+  protected settings = PROCESS_SETTINGS;
   protected legend = Object.values(STYLES);
   name = signal('');
   tab = signal<'props' | 'data' | 'log' | 'history'>('props');
@@ -522,6 +460,8 @@ export class Editor implements AfterViewInit, OnDestroy {
   commentSel = signal(false);
   /** Choices for the secret selects (name and host only). */
   secrets = signal<SecretInfo[]>([]);
+  /** The global settings, shown as the defaults of empty process settings. */
+  globals = signal<Settings>({});
   /** Targets for call_process. */
   processes = signal<ProcessSummary[]>([]);
   /** Keys of this process's data, offered in the parameter mapping. */
@@ -564,11 +504,15 @@ export class Editor implements AfterViewInit, OnDestroy {
       next: (list) => this.processes.set(list),
       error: (e) => this.error.set('Could not load the process list: ' + errorText(e)),
     });
-    // GET /api/secrets is for editors and admins; viewers only see the stored names.
+    // GET /api/secrets and /api/settings are for editors and admins; viewers only see what the process stores.
     if (this.api.canEdit()) {
       this.api.secrets().subscribe({
         next: (list) => this.secrets.set(list),
         error: (e) => this.error.set('Could not load the secrets: ' + errorText(e)),
+      });
+      this.api.settings().subscribe({
+        next: (s) => this.globals.set(s),
+        error: (e) => this.error.set('Could not load the global settings: ' + errorText(e)),
       });
     }
     try {
@@ -734,8 +678,20 @@ export class Editor implements AfterViewInit, OnDestroy {
     return sel.element.businessObject.get('runner:' + field) ?? '';
   }
 
-  protected provider(ps: Target): string {
-    return this.value(ps, 'aiProvider') || 'claude';
+  /** The global setting an empty field falls back to, or '' (see globalDefault). */
+  protected globalOf(ps: Target, section: SettingSection, f: SettingField): string {
+    return globalDefault(section, f.name, this.globals(), (name) => this.value(ps, name));
+  }
+
+  protected placeholder(ps: Target, section: SettingSection, f: SettingField): string {
+    const global = this.globalOf(ps, section, f);
+    return global ? 'default: ' + global : (f.placeholder ?? '');
+  }
+
+  /** The AI provider in effect, which decides the AI fields shown; section is the AI section. */
+  protected provider(ps: Target, section: SettingSection): string {
+    const f = { name: 'aiProvider', label: '' };
+    return this.value(ps, 'aiProvider') || this.globalOf(ps, section, f) || 'claude';
   }
 
   /** The stored secret name when it is not in the list (deleted, or the list is not loaded), so the select still shows it. */

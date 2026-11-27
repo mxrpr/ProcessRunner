@@ -6,6 +6,7 @@ import { ProcessList } from './processes/process-list';
 import { RunList } from './runs/run-list';
 import { RunView } from './runs/run-view';
 import { Secrets } from './secrets/secrets';
+import { Settings } from './settings/settings';
 import { Users } from './users/users';
 
 export const routes: Routes = [
@@ -26,6 +27,7 @@ export const routes: Routes = [
       { path: 'runs/:id', component: RunView },
       { path: 'users', component: Users, canActivate: [adminGuard] },
       { path: 'secrets', component: Secrets, canActivate: [adminGuard] },
+      { path: 'settings', component: Settings, canActivate: [adminGuard] },
     ],
   },
   { path: '**', redirectTo: '' },

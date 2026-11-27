@@ -272,13 +272,15 @@ func runnerAttrs(attrs []xml.Attr) map[string]string {
 }
 
 var settingValues = map[string][]string{
-	"smtpTLS":      {"starttls", "tls", "none"},
+	"smtpTLS":      {"starttls", "tls", "none", "auto"},
 	"imapTLS":      {"tls", "starttls", "none"},
 	"aiProvider":   {"claude", "openai"},
 	"aiFallback":   {"true", "false"},
 	"logEnabled":   {"true", "false"},
 	"logLevel":     {"debug", "info", "warn", "error"},
 	"timerEnabled": {"true", "false"},
+	// A global setting only (see globalSettings), checked here with the rest.
+	"serverLogLevel": {"debug", "info", "warn", "error"},
 }
 
 // checkSettings checks the format of the process settings; whether named secrets exist is checked

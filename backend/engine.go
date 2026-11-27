@@ -118,13 +118,15 @@ func execute(ctx context.Context, s *Store, g *Graph, p Process, startedBy strin
 		Version: p.CurrentVersion, Steps: []Step{}}
 	s.active.add(ActiveRun{ID: run.ID, ProcessID: p.ID, ProcessName: p.Name, StartedBy: startedBy, StartedAt: run.StartedAt})
 	defer s.active.remove(run.ID)
-	r := &runner{ctx: ctx, s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin,
-		log: processLogger(s, p.ID, run.ID, g.Settings)}
+	r := &runner{ctx: ctx, s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin}
+	ps, err := r.settings(g)
+	r.log = processLogger(s, p.ID, run.ID, ps) // without settings (err): the default log, and the run fails
 	slog.Info("run started", "run", run.ID, "process", p.ID, "startedBy", startedBy)
 	r.log.Info("run started", "startedBy", startedBy)
-	vars, err := r.load(p.ID)
 	if err == nil {
-		r.vars = vars
+		r.vars, err = r.load(p.ID)
+	}
+	if err == nil {
 		err = r.walk(g, "", 0)
 	}
 	level := slog.LevelInfo
@@ -277,11 +279,15 @@ func (r *runner) nested(g *Graph, id string, calleeVars, in map[string]string, p
 	if err := r.save(id, in); err != nil {
 		return err
 	}
+	ps, err := r.settings(g)
+	if err != nil {
+		return err
+	}
 	log := r.stepLog(&r.run.Steps[i])
 	log.Info(r.run.Steps[i].Type+" entered", "process", id)
 	callerPID, callerVars, callerLog := r.pid, r.vars, r.log
-	r.pid, r.vars, r.log = id, calleeVars, processLogger(r.s, id, r.run.ID, g.Settings)
-	err := r.walk(g, prefix, depth)
+	r.pid, r.vars, r.log = id, calleeVars, processLogger(r.s, id, r.run.ID, ps)
+	err = r.walk(g, prefix, depth)
 	r.pid, r.vars, r.log = callerPID, callerVars, callerLog
 	status := "ok"
 	if err != nil {
@@ -315,6 +321,16 @@ func (r *runner) copyBack(n *Node, results map[string]string, i int) error {
 	maps.Copy(r.run.Steps[i].Outputs, out)
 	r.scrub(&r.run.Steps[i], out, nil)
 	return r.save(r.pid, out)
+}
+
+// settings returns the settings g runs with: its own and the global ones, read now, so a change on the
+// Settings page reaches the next step. The mail, AI and log code reads settings only through here.
+func (r *runner) settings(g *Graph) (map[string]string, error) {
+	global, err := r.s.LoadSettings()
+	if err != nil {
+		return nil, fmt.Errorf("load settings: %w", err)
+	}
+	return resolveSettings(g.Settings, global), nil
 }
 
 // secret returns the value of secret name if it is bound to exactly host, the server or base URL
@@ -394,7 +410,7 @@ func (r *runner) execNode(g *Graph, n *Node, step *Step) (string, map[string]str
 		next, err := switchStep(n, step, r.vars)
 		return next, nil, err
 	case "send_mail":
-		cfg, err := r.smtpConfig(g.Settings)
+		cfg, err := r.smtpConfig(g)
 		if err != nil {
 			return "", nil, err
 		}

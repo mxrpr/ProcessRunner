@@ -107,6 +107,16 @@ export interface SecretInfo {
   name: string;
   host: string;
 }
+/** Setting name to value (GET and PUT /api/settings); a setting that is not set is missing. */
+export type Settings = Record<string, string>;
+/** One change of a global setting; '' is "not set". */
+export interface SettingChange {
+  changedAt: string;
+  changedBy: string;
+  key: string;
+  oldValue: string;
+  newValue: string;
+}
 
 /** Text of an API error: the backend's `{error}` body, else the HTTP status text. */
 export function errorText(e: unknown): string {
@@ -223,6 +233,19 @@ export class Api {
   }
   deleteSecret(name: string) {
     return this.http.delete(`/api/secrets/${encodeURIComponent(name)}`);
+  }
+
+  /** The global settings: the defaults of every process. For editors and admins. */
+  settings() {
+    return this.http.get<Settings>('/api/settings');
+  }
+  /** Replaces all global settings and returns them as stored. */
+  saveSettings(settings: Settings) {
+    return this.http.put<Settings>('/api/settings', settings);
+  }
+  /** The newest 200 changes, newest first. */
+  settingsHistory() {
+    return this.http.get<SettingChange[]>('/api/settings/history');
   }
 }
 

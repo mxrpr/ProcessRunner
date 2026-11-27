@@ -150,7 +150,6 @@ func TestEngineStepCap(t *testing.T) {
 }
 
 func TestEngineMailErrorFailsRun(t *testing.T) {
-	t.Setenv("SMTP_HOST", "")
 	run, data := mustRun(t, newStore(t, nil), doc(start, `<bpmn:sendTask id="m" r:to="a@b.c" r:subject="hi ${who}"/>`,
 		script("b", "echo ran=1", ""), stop, flow("start", "m"), flow("m", "b"), flow("b", "stop")))
 	if run.Status != "failed" || !strings.Contains(run.Error, "unknown variable ${who}") || data["ran"] != "" {
@@ -278,7 +277,6 @@ func TestEngineCallMappingMissingKey(t *testing.T) {
 }
 
 func TestEngineCallFailures(t *testing.T) {
-	t.Setenv("SMTP_HOST", "")
 	s := newStore(t, nil)
 	bad := saveProcess(t, s, doc(start, `<bpmn:sendTask id="m" r:to="a@b.c" r:subject="${who}"/>`, stop,
 		flow("start", "m"), flow("m", "stop")))
