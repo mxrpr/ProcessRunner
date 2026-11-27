@@ -1,0 +1,367 @@
+package main
+
+import (
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+const (
+	bpmnNS   = "http://www.omg.org/spec/BPMN/20100524/MODEL"
+	runnerNS = "http://bpmn-runner/schema/1.0"
+)
+
+// Node is one process element. For if/else gateways with a condition, Out[0] is the
+// "true" target and Out[1] the else target (sorted so by parseBPMN).
+type Node struct {
+	ID    string
+	Name  string
+	Type  string // start, stop, if, else, send_mail, run_bash_ps, call_process, receive_mail, ai_prompt
+	Attrs map[string]string
+	Out   []string
+}
+
+type Graph struct {
+	Nodes    map[string]*Node
+	Start    string
+	Settings map[string]string // runner attributes of bpmn:process (SMTP, IMAP, AI)
+}
+
+// secretSettings are the process settings that name a secret.
+var secretSettings = []string{"smtpSecret", "imapSecret", "aiSecret"}
+
+// Secrets returns the names of the secrets g's settings refer to.
+func (g *Graph) Secrets() []string {
+	var names []string
+	for _, k := range secretSettings {
+		if v := g.Settings[k]; v != "" {
+			names = append(names, v)
+		}
+	}
+	return names
+}
+
+// Calls returns the ids of the processes g calls.
+func (g *Graph) Calls() []string {
+	var ids []string
+	for _, n := range g.Nodes {
+		if n.Type == "call_process" {
+			ids = append(ids, n.Attrs["process"])
+		}
+	}
+	return ids
+}
+
+func (g *Graph) HasScript() bool {
+	for _, n := range g.Nodes {
+		if n.Type == "run_bash_ps" {
+			return true
+		}
+	}
+	return false
+}
+
+type xmlElem struct {
+	XMLName   xml.Name
+	ID        string     `xml:"id,attr"`
+	Name      string     `xml:"name,attr"`
+	SourceRef string     `xml:"sourceRef,attr"`
+	TargetRef string     `xml:"targetRef,attr"`
+	Attrs     []xml.Attr `xml:",any,attr"`
+}
+
+type xmlDefs struct {
+	XMLName   xml.Name
+	Processes []struct {
+		Attrs []xml.Attr `xml:",any,attr"`
+		Elems []xmlElem  `xml:",any"`
+	} `xml:"http://www.omg.org/spec/BPMN/20100524/MODEL process"`
+}
+
+var bpmnTypes = map[string]string{
+	"startEvent":       "start",
+	"endEvent":         "stop",
+	"exclusiveGateway": "gateway",
+	"sendTask":         "send_mail",
+	"scriptTask":       "run_bash_ps",
+	"callActivity":     "call_process",
+	"receiveTask":      "receive_mail",
+	"serviceTask":      "service",
+}
+
+// ignored are BPMN children of a process that carry no behaviour.
+var ignored = map[string]bool{"documentation": true, "extensionElements": true, "textAnnotation": true, "association": true}
+
+// parseBPMN parses and validates a process; every error is meant for the user who drew it.
+func parseBPMN(src string) (*Graph, error) {
+	var d xmlDefs
+	if err := xml.Unmarshal([]byte(src), &d); err != nil {
+		return nil, fmt.Errorf("invalid XML: %w", err)
+	}
+	if d.XMLName.Space != bpmnNS || d.XMLName.Local != "definitions" {
+		return nil, errors.New("root element must be bpmn:definitions")
+	}
+	if len(d.Processes) != 1 {
+		return nil, fmt.Errorf("want exactly one bpmn:process, found %d", len(d.Processes))
+	}
+	g := &Graph{Nodes: map[string]*Node{}, Settings: runnerAttrs(d.Processes[0].Attrs)}
+	if err := checkSettings(g.Settings); err != nil {
+		return nil, fmt.Errorf("process settings: %w", err)
+	}
+	var flows []xmlElem
+	for _, e := range d.Processes[0].Elems {
+		if e.XMLName.Space != bpmnNS || ignored[e.XMLName.Local] {
+			continue
+		}
+		if e.XMLName.Local == "sequenceFlow" {
+			flows = append(flows, e)
+			continue
+		}
+		typ, ok := bpmnTypes[e.XMLName.Local]
+		if !ok {
+			return nil, fmt.Errorf("element %s (%s) is not supported", e.XMLName.Local, e.ID)
+		}
+		if e.ID == "" || g.Nodes[e.ID] != nil {
+			return nil, fmt.Errorf("element %s has a missing or duplicate id %q", e.XMLName.Local, e.ID)
+		}
+		n := &Node{ID: e.ID, Name: e.Name, Type: typ, Attrs: runnerAttrs(e.Attrs)}
+		if typ == "service" {
+			if n.Attrs["kind"] != "ai" {
+				return nil, fmt.Errorf("service task %s needs runner:kind \"ai\"", e.ID)
+			}
+			n.Type = "ai_prompt"
+		}
+		if typ == "gateway" {
+			n.Type = n.Attrs["kind"]
+			if n.Type != "if" && n.Type != "else" {
+				return nil, fmt.Errorf("exclusive gateway %s needs runner:kind \"if\" or \"else\"", e.ID)
+			}
+		}
+		if typ == "start" {
+			if g.Start != "" {
+				return nil, errors.New("process has more than one start event")
+			}
+			g.Start = n.ID
+		}
+		g.Nodes[n.ID] = n
+	}
+	if g.Start == "" {
+		return nil, errors.New("process has no start event")
+	}
+	for _, f := range flows {
+		src, dst := g.Nodes[f.SourceRef], g.Nodes[f.TargetRef]
+		if src == nil || dst == nil {
+			return nil, fmt.Errorf("sequence flow %s must connect two supported elements", f.ID)
+		}
+		src.Out = append(src.Out, dst.ID)
+	}
+	stops := 0
+	for _, n := range g.Nodes {
+		if err := checkNode(g, n); err != nil {
+			return nil, fmt.Errorf("%s %q: %w", n.Type, label(n), err)
+		}
+		if n.Type == "stop" {
+			stops++
+		}
+	}
+	if stops == 0 {
+		return nil, errors.New("process has no end event")
+	}
+	return g, checkReachable(g)
+}
+
+func runnerAttrs(attrs []xml.Attr) map[string]string {
+	m := map[string]string{}
+	for _, a := range attrs {
+		if a.Name.Space == runnerNS {
+			m[a.Name.Local] = a.Value
+		}
+	}
+	return m
+}
+
+var settingValues = map[string][]string{
+	"smtpTLS":    {"starttls", "tls", "none"},
+	"imapTLS":    {"tls", "starttls", "none"},
+	"aiProvider": {"claude", "openai"},
+	"aiFallback": {"true", "false"},
+}
+
+// checkSettings checks the format of the process settings; whether named secrets exist is checked
+// on save (needs the store), and missing settings fail the step that needs them.
+func checkSettings(ps map[string]string) error {
+	for k, allowed := range settingValues {
+		if v := ps[k]; v != "" && !slices.Contains(allowed, v) {
+			return fmt.Errorf("%s must be one of %s, not %q", k, strings.Join(allowed, ", "), v)
+		}
+	}
+	for _, k := range []string{"smtpPort", "imapPort"} {
+		if err := checkInt(ps, k, 1, 65535); err != nil {
+			return err
+		}
+	}
+	if v := ps["aiBaseURL"]; v != "" {
+		if u, err := url.Parse(v); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("aiBaseURL must be an http or https URL, not %q", v)
+		}
+	}
+	return nil
+}
+
+// checkInt checks that attrs[k], when set, is a whole number from lo to hi.
+func checkInt(attrs map[string]string, k string, lo, hi int) error {
+	if v := attrs[k]; v != "" {
+		if t, err := strconv.Atoi(v); err != nil || t < lo || t > hi {
+			return fmt.Errorf("%s must be a whole number from %d to %d", k, lo, hi)
+		}
+	}
+	return nil
+}
+
+// checkOutputVar checks that outputVar is set and stays a valid data key with suffix, the longest one written.
+func checkOutputVar(n *Node, suffix string) error {
+	if v := n.Attrs["outputVar"]; v == "" || !keyRe.MatchString(v+suffix) {
+		return fmt.Errorf("outputVar %q must be 1-%d characters of A-Z a-z 0-9 _ . -", v, 64-len(suffix))
+	}
+	return nil
+}
+
+func label(n *Node) string {
+	if n.Name != "" {
+		return n.Name
+	}
+	return n.ID
+}
+
+func wantOut(n *Node, want int) error {
+	if len(n.Out) != want {
+		return fmt.Errorf("needs exactly %d outgoing flow(s), has %d", want, len(n.Out))
+	}
+	return nil
+}
+
+func checkNode(g *Graph, n *Node) error {
+	switch n.Type {
+	case "stop":
+		return wantOut(n, 0)
+	case "start", "send_mail":
+		return wantOut(n, 1)
+	case "run_bash_ps":
+		if s := n.Attrs["shell"]; s != "" && s != "bash" && s != "pwsh" {
+			return fmt.Errorf("shell must be bash or pwsh, not %q", s)
+		}
+		if strings.TrimSpace(n.Attrs["script"]) == "" {
+			return errors.New("script is empty")
+		}
+		// v+"_exit" is also written, so it must be a valid key too.
+		if v := n.Attrs["outputVar"]; v != "" && !keyRe.MatchString(v+"_exit") {
+			return fmt.Errorf("outputVar %q must be 1-59 characters of A-Z a-z 0-9 _ . -", v)
+		}
+		if err := checkInt(n.Attrs, "timeoutSec", 1, maxTimeoutSec); err != nil {
+			return err
+		}
+		return wantOut(n, 1)
+	case "receive_mail":
+		if err := checkOutputVar(n, "_subject"); err != nil {
+			return err
+		}
+		if err := checkInt(n.Attrs, "timeoutSec", 1, maxTimeoutSec); err != nil {
+			return err
+		}
+		if err := checkInt(n.Attrs, "pollSec", minPollSec, maxTimeoutSec); err != nil {
+			return err
+		}
+		return wantOut(n, 1)
+	case "ai_prompt":
+		if strings.TrimSpace(n.Attrs["prompt"]) == "" {
+			return errors.New("prompt is empty")
+		}
+		if err := checkOutputVar(n, ""); err != nil {
+			return err
+		}
+		if err := checkInt(n.Attrs, "timeoutSec", 1, maxTimeoutSec); err != nil {
+			return err
+		}
+		return wantOut(n, 1)
+	case "call_process":
+		// Whether the process exists is checked on save (needs the store) and again when the step runs.
+		if !idRe.MatchString(n.Attrs["process"]) {
+			return fmt.Errorf("process must be a process id (1-64 characters of a-z 0-9 -), not %q", n.Attrs["process"])
+		}
+		for _, k := range []string{"inputs", "outputs"} {
+			if _, err := parseMapping(n.Attrs[k]); err != nil {
+				return fmt.Errorf("%s: %w", k, err)
+			}
+		}
+		return wantOut(n, 1)
+	case "if", "else":
+		if n.Type == "else" && n.Attrs["condition"] == "" {
+			return wantOut(n, 1)
+		}
+		if _, err := parseCond(n.Attrs["condition"]); err != nil {
+			return err
+		}
+		if err := wantOut(n, 2); err != nil {
+			return err
+		}
+		a, b := g.Nodes[n.Out[0]].Type == "else", g.Nodes[n.Out[1]].Type == "else"
+		if a == b {
+			return errors.New("exactly one of the two outgoing flows must go to an else element")
+		}
+		if a {
+			n.Out[0], n.Out[1] = n.Out[1], n.Out[0]
+		}
+	}
+	return nil
+}
+
+// parseMapping parses a call_process runner:inputs or runner:outputs list: comma-separated items
+// "dst=src", or a bare "key" for key=key. Each target may appear once. "" is no mapping.
+func parseMapping(list string) ([][2]string, error) {
+	var pairs [][2]string
+	if strings.TrimSpace(list) == "" {
+		return pairs, nil
+	}
+	seen := map[string]bool{}
+	for _, item := range strings.Split(list, ",") {
+		dst, src, ok := strings.Cut(item, "=")
+		dst, src = strings.TrimSpace(dst), strings.TrimSpace(src)
+		if !ok {
+			src = dst
+		}
+		if !keyRe.MatchString(dst) || !keyRe.MatchString(src) {
+			return nil, fmt.Errorf("item %q must be key=key or key, with keys of 1-64 characters of A-Z a-z 0-9 _ . -", strings.TrimSpace(item))
+		}
+		if seen[dst] {
+			return nil, fmt.Errorf("%s is set twice", dst)
+		}
+		seen[dst] = true
+		pairs = append(pairs, [2]string{dst, src})
+	}
+	return pairs, nil
+}
+
+func checkReachable(g *Graph) error {
+	seen := map[string]bool{g.Start: true}
+	queue := []string{g.Start}
+	for len(queue) > 0 {
+		n := g.Nodes[queue[0]]
+		queue = queue[1:]
+		for _, id := range n.Out {
+			if !seen[id] {
+				seen[id] = true
+				queue = append(queue, id)
+			}
+		}
+	}
+	for id, n := range g.Nodes {
+		if !seen[id] {
+			return fmt.Errorf("%s %q cannot be reached from the start event", n.Type, label(n))
+		}
+	}
+	return nil
+}

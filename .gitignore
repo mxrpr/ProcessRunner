@@ -1,0 +1,5 @@
+data/
+node_modules/
+dist/
+.angular/
+backend/bpmn-runner

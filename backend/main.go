@@ -1,0 +1,509 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	maxBody          = 4 << 20
+	maxNameLen       = 200
+	maxSecretLen     = 8 << 10
+	maxSecretHostLen = 500
+)
+
+var usernameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	store, err := NewStore(env("DATA_DIR", "./data"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	auth, err := NewAuth(store)
+	if err != nil {
+		log.Fatal(err)
+	}
+	go sampleCPU(cpuSampleEvery)
+	addr := env("ADDR", "127.0.0.1:8080")
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           routes(store, auth, env("STATIC_DIR", "../frontend/dist/frontend/browser")),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		// No WriteTimeout: a run finishes inside its request and may take minutes.
+	}
+	log.Printf("listening on http://%s", addr)
+	log.Fatal(srv.ListenAndServe())
+}
+
+func routes(s *Store, a *Auth, staticDir string) http.Handler {
+	h := &api{s: s, a: a}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/login", h.login)
+	mux.HandleFunc("POST /api/logout", h.logout)
+	mux.HandleFunc("GET /api/me", a.require("viewer", h.me))
+	mux.HandleFunc("GET /api/processes", a.require("viewer", h.listProcesses))
+	mux.HandleFunc("POST /api/processes", a.require("editor", h.createProcess))
+	mux.HandleFunc("GET /api/processes/{id}", a.require("viewer", h.getProcess))
+	mux.HandleFunc("PUT /api/processes/{id}", a.require("editor", h.updateProcess))
+	mux.HandleFunc("DELETE /api/processes/{id}", a.require("editor", h.deleteProcess))
+	mux.HandleFunc("POST /api/processes/{id}/run", a.require("editor", h.runProcess))
+	mux.HandleFunc("GET /api/processes/{id}/data", a.require("viewer", h.getData))
+	mux.HandleFunc("PUT /api/processes/{id}/data", a.require("editor", h.putData))
+	mux.HandleFunc("GET /api/runs", a.require("viewer", h.listRuns))
+	mux.HandleFunc("GET /api/runs/active", a.require("viewer", h.activeRuns))
+	mux.HandleFunc("GET /api/runs/{id}", a.require("viewer", h.getRun))
+	mux.HandleFunc("GET /api/stats", a.require("viewer", h.stats))
+	mux.HandleFunc("GET /api/users", a.require("admin", h.listUsers))
+	mux.HandleFunc("POST /api/users", a.require("admin", h.createUser))
+	mux.HandleFunc("DELETE /api/users/{name}", a.require("admin", h.deleteUser))
+	mux.HandleFunc("GET /api/secrets", a.require("editor", h.listSecrets))
+	mux.HandleFunc("PUT /api/secrets/{name}", a.require("admin", h.putSecret))
+	mux.HandleFunc("DELETE /api/secrets/{name}", a.require("admin", h.deleteSecret))
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { httpError(w, http.StatusNotFound, "no such API route") })
+	mux.Handle("/", spa(staticDir))
+	return mux
+}
+
+// spa serves the built frontend and answers unknown paths with index.html (client-side routes).
+// http.Dir confines paths to dir.
+func spa(dir string) http.Handler {
+	root := http.Dir(dir)
+	files := http.FileServer(root)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f, err := root.Open(path.Clean(r.URL.Path)); err == nil {
+			st, err := f.Stat()
+			f.Close()
+			if err == nil && !st.IsDir() {
+				files.ServeHTTP(w, r)
+				return
+			}
+		}
+		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+	})
+}
+
+type api struct {
+	s *Store
+	a *Auth
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("write response: %v", err)
+	}
+}
+
+func httpError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// internalError logs the detail and returns a generic message, so paths and internals do not leak.
+func internalError(w http.ResponseWriter, err error) {
+	log.Printf("internal error: %v", err)
+	httpError(w, http.StatusInternalServerError, "internal server error")
+}
+
+// storeError maps ErrNotFound to 404 and anything else to 500.
+func storeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrNotFound) {
+		httpError(w, http.StatusNotFound, "not found")
+		return
+	}
+	internalError(w, err)
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(v); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			httpError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		} else {
+			httpError(w, http.StatusBadRequest, "invalid JSON body")
+		}
+		return false
+	}
+	return true
+}
+
+func (h *api) login(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Username, Password string }
+	if !readJSON(w, r, &in) {
+		return
+	}
+	token, u, ok := h.a.Login(in.Username, in.Password)
+	if !ok {
+		httpError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	// Not Secure: the server serves plain HTTP on localhost by default.
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
+	writeJSON(w, http.StatusOK, map[string]string{"username": u.Username, "role": u.Role})
+}
+
+func (h *api) logout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		h.a.Logout(c.Value)
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *api) me(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	writeJSON(w, http.StatusOK, map[string]string{"username": u.Username, "role": u.Role})
+}
+
+func (h *api) listProcesses(w http.ResponseWriter, r *http.Request) {
+	list, err := h.s.ListProcesses()
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	runs, err := h.s.RunIndex()
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	last := map[string]*RunSummary{}
+	for i, r := range runs {
+		if l := last[r.ProcessID]; l == nil || r.ID > l.ID { // run ids sort by start time
+			last[r.ProcessID] = &runs[i]
+		}
+	}
+	type item struct {
+		ID      string      `json:"id"`
+		Name    string      `json:"name"`
+		LastRun *RunSummary `json:"lastRun"`
+	}
+	out := make([]item, len(list))
+	for i, p := range list {
+		out[i] = item{p.ID, p.Name, last[p.ID]}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// checkedProcess reads {name,xml}, validates both and applies the bash rule for the caller's role.
+func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, bool) {
+	var p Process
+	if !readJSON(w, r, &p) {
+		return p, false
+	}
+	p.Name = strings.TrimSpace(p.Name)
+	if p.Name == "" || utf8.RuneCountInString(p.Name) > maxNameLen {
+		httpError(w, http.StatusBadRequest, "name must be 1 to 200 characters")
+		return p, false
+	}
+	g, err := parseBPMN(p.XML)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return p, false
+	}
+	for _, id := range g.Calls() {
+		if _, err := h.s.GetProcess(id); errors.Is(err, ErrNotFound) {
+			httpError(w, http.StatusBadRequest, "called process "+id+" does not exist")
+			return p, false
+		} else if err != nil {
+			internalError(w, err)
+			return p, false
+		}
+	}
+	if names := g.Secrets(); len(names) > 0 {
+		secrets, err := h.s.LoadSecrets()
+		if err != nil {
+			internalError(w, err)
+			return p, false
+		}
+		for _, name := range names {
+			if _, ok := secrets[name]; !ok {
+				httpError(w, http.StatusBadRequest, "secret "+name+" does not exist")
+				return p, false
+			}
+		}
+	}
+	// Only direct scripts count here; scripts reached through call_process are checked when the process runs.
+	if g.HasScript() && currentUser(r).Role != "admin" {
+		httpError(w, http.StatusForbidden, "only admins may save processes with a run_bash_ps step")
+		return p, false
+	}
+	return p, true
+}
+
+// reachesScript reports whether g, or a process it reaches through call_process, has a run_bash_ps step.
+// Missing or invalid callees are skipped: the engine fails the run when it reaches them.
+func reachesScript(s *Store, g *Graph) (bool, error) {
+	seen := map[string]bool{} // cycle protection: each process is read once
+	for todo := []*Graph{g}; len(todo) > 0; {
+		g, todo = todo[len(todo)-1], todo[:len(todo)-1]
+		if g.HasScript() {
+			return true, nil
+		}
+		for _, id := range g.Calls() {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			p, err := s.GetProcess(id)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+			if cg, err := parseBPMN(p.XML); err == nil {
+				todo = append(todo, cg)
+			}
+		}
+	}
+	return false, nil
+}
+
+func (h *api) createProcess(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.checkedProcess(w, r)
+	if !ok {
+		return
+	}
+	p, err := h.s.CreateProcess(p.Name, p.XML)
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, p)
+}
+
+func (h *api) getProcess(w http.ResponseWriter, r *http.Request) {
+	p, err := h.s.GetProcess(r.PathValue("id"))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (h *api) updateProcess(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.checkedProcess(w, r)
+	if !ok {
+		return
+	}
+	p.ID = r.PathValue("id")
+	if err := h.s.UpdateProcess(p); err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (h *api) deleteProcess(w http.ResponseWriter, r *http.Request) {
+	if err := h.s.DeleteProcess(r.PathValue("id")); err != nil {
+		storeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *api) runProcess(w http.ResponseWriter, r *http.Request) {
+	p, err := h.s.GetProcess(r.PathValue("id"))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	g, err := parseBPMN(p.XML)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	admin := currentUser(r).Role == "admin"
+	if !admin {
+		script, err := reachesScript(h.s, g)
+		if err != nil {
+			internalError(w, err)
+			return
+		}
+		if script {
+			httpError(w, http.StatusForbidden, "only admins may run processes with a run_bash_ps step, also inside called processes")
+			return
+		}
+	}
+	// The run stops if the client goes away (r.Context is cancelled), and is logged as failed.
+	run := execute(r.Context(), h.s, g, p, currentUser(r).Username, admin)
+	if err := h.s.SaveRun(run); err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, run)
+}
+
+// listRuns lists the runs of ?process=, or without it the newest runs of all processes.
+func (h *api) listRuns(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("process")
+	if r.URL.Query().Has("process") && !idRe.MatchString(id) {
+		httpError(w, http.StatusBadRequest, "query parameter process must be a process id")
+		return
+	}
+	list, err := h.s.ListRuns(id)
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *api) getRun(w http.ResponseWriter, r *http.Request) {
+	run, err := h.s.GetRun(r.PathValue("id"))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, run)
+}
+
+func (h *api) activeRuns(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.s.active.list())
+}
+
+func (h *api) getData(w http.ResponseWriter, r *http.Request) {
+	m, err := h.s.LoadData(r.PathValue("id"))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
+
+func (h *api) putData(w http.ResponseWriter, r *http.Request) {
+	var m map[string]string
+	if !readJSON(w, r, &m) {
+		return
+	}
+	if m == nil {
+		m = map[string]string{}
+	}
+	for k, v := range m {
+		if !keyRe.MatchString(k) {
+			httpError(w, http.StatusBadRequest, "key "+k+" must be 1-64 characters of A-Z a-z 0-9 _ . -")
+			return
+		}
+		if strings.ContainsRune(v, 0) {
+			httpError(w, http.StatusBadRequest, "value of "+k+" contains a NUL byte")
+			return
+		}
+	}
+	if err := h.s.ReplaceData(r.PathValue("id"), m); err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
+
+func (h *api) listUsers(w http.ResponseWriter, r *http.Request) {
+	out := []map[string]string{}
+	for _, u := range h.a.Users() {
+		out = append(out, map[string]string{"username": u.Username, "role": u.Role})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *api) createUser(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Username, Password, Role string }
+	if !readJSON(w, r, &in) {
+		return
+	}
+	switch {
+	case !usernameRe.MatchString(in.Username):
+		httpError(w, http.StatusBadRequest, "username must be 1-64 characters of A-Z a-z 0-9 _ . -")
+	case len(in.Password) < 8 || len(in.Password) > 72: // bcrypt uses at most 72 bytes
+		httpError(w, http.StatusBadRequest, "password must be 8 to 72 bytes")
+	case roleRank[in.Role] == 0:
+		httpError(w, http.StatusBadRequest, "role must be admin, editor or viewer")
+	default:
+		err := h.a.AddUser(in.Username, in.Password, in.Role)
+		if errors.Is(err, errUserExists) {
+			httpError(w, http.StatusConflict, err.Error())
+		} else if err != nil {
+			internalError(w, err)
+		} else {
+			writeJSON(w, http.StatusCreated, map[string]string{"username": in.Username, "role": in.Role})
+		}
+	}
+}
+
+func (h *api) deleteUser(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	// Only admins get here, and they cannot delete themselves, so one admin always remains.
+	if name == currentUser(r).Username {
+		httpError(w, http.StatusBadRequest, "you cannot delete your own account")
+		return
+	}
+	if err := h.a.DeleteUser(name); err != nil {
+		storeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// listSecrets returns name and host only: values never leave the server.
+func (h *api) listSecrets(w http.ResponseWriter, r *http.Request) {
+	m, err := h.s.LoadSecrets()
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	out := []map[string]string{}
+	for name, sec := range m {
+		out = append(out, map[string]string{"name": name, "host": sec.Host})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i]["name"] < out[j]["name"] })
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *api) putSecret(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var in Secret
+	if !readJSON(w, r, &in) {
+		return
+	}
+	badChar := func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }
+	switch {
+	case !keyRe.MatchString(name):
+		httpError(w, http.StatusBadRequest, "name must be 1-64 characters of A-Z a-z 0-9 _ . -")
+	case in.Value == "" || len(in.Value) > maxSecretLen || strings.ContainsRune(in.Value, 0):
+		httpError(w, http.StatusBadRequest, "value must be 1 to 8192 bytes without NUL")
+	case in.Host == "" || len(in.Host) > maxSecretHostLen || strings.IndexFunc(in.Host, badChar) >= 0:
+		httpError(w, http.StatusBadRequest, "host must be a host:port or base URL of 1 to 500 bytes without spaces")
+	default:
+		if err := h.s.PutSecret(name, in); err != nil {
+			internalError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"name": name, "host": in.Host})
+	}
+}
+
+func (h *api) deleteSecret(w http.ResponseWriter, r *http.Request) {
+	if err := h.s.DeleteSecret(r.PathValue("name")); err != nil {
+		storeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

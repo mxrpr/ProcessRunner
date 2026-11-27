@@ -1,0 +1,45 @@
+{
+  "name": "runner",
+  "prefix": "runner",
+  "uri": "http://bpmn-runner/schema/1.0",
+  "xml": { "tagAlias": "lowerCase" },
+  "associations": [],
+  "types": [
+    {
+      "name": "RunnerAttrs",
+      "extends": ["bpmn:BaseElement"],
+      "properties": [
+        { "name": "kind", "isAttr": true, "type": "String" },
+        { "name": "condition", "isAttr": true, "type": "String" },
+        { "name": "to", "isAttr": true, "type": "String" },
+        { "name": "subject", "isAttr": true, "type": "String" },
+        { "name": "body", "isAttr": true, "type": "String" },
+        { "name": "shell", "isAttr": true, "type": "String" },
+        { "name": "outputVar", "isAttr": true, "type": "String" },
+        { "name": "timeoutSec", "isAttr": true, "type": "String" },
+        { "name": "process", "isAttr": true, "type": "String" },
+        { "name": "inputs", "isAttr": true, "type": "String" },
+        { "name": "outputs", "isAttr": true, "type": "String" },
+        { "name": "pollSec", "isAttr": true, "type": "String" },
+        { "name": "system", "isAttr": true, "type": "String" },
+        { "name": "prompt", "isAttr": true, "type": "String" },
+        { "name": "smtpHost", "isAttr": true, "type": "String" },
+        { "name": "smtpPort", "isAttr": true, "type": "String" },
+        { "name": "smtpUser", "isAttr": true, "type": "String" },
+        { "name": "smtpSecret", "isAttr": true, "type": "String" },
+        { "name": "smtpFrom", "isAttr": true, "type": "String" },
+        { "name": "smtpTLS", "isAttr": true, "type": "String" },
+        { "name": "imapHost", "isAttr": true, "type": "String" },
+        { "name": "imapPort", "isAttr": true, "type": "String" },
+        { "name": "imapUser", "isAttr": true, "type": "String" },
+        { "name": "imapSecret", "isAttr": true, "type": "String" },
+        { "name": "imapTLS", "isAttr": true, "type": "String" },
+        { "name": "aiProvider", "isAttr": true, "type": "String" },
+        { "name": "aiModel", "isAttr": true, "type": "String" },
+        { "name": "aiBaseURL", "isAttr": true, "type": "String" },
+        { "name": "aiSecret", "isAttr": true, "type": "String" },
+        { "name": "aiFallback", "isAttr": true, "type": "String" }
+      ]
+    }
+  ]
+}

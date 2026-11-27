@@ -1,0 +1,135 @@
+// bpmn-js module: palette and context pad limited to our 9 element types.
+// diagram-js services are untyped (`any`) in bpmn-js's own typings, so they are typed loosely here too.
+import { is } from 'bpmn-js/lib/util/ModelUtil';
+import { RUNNER_TYPES, RunnerTypeDef } from './runner-types';
+
+/** Modeler config key `runner`: editors may not save bash/pwsh steps, so they do not get the tool. */
+export interface RunnerConfig {
+  allowScript: boolean;
+}
+
+function allowedTypes(config: RunnerConfig | undefined): RunnerTypeDef[] {
+  return RUNNER_TYPES.filter((t) => t.type !== 'run_bash_ps' || config?.allowScript);
+}
+
+/** Creates the shape for one of our types; if/else get runner:kind and a visible label, scripts default to bash. */
+function createShape(elementFactory: any, bpmnFactory: any, def: RunnerTypeDef) {
+  const businessObject = bpmnFactory.create(def.bpmnType);
+  if (def.kind) {
+    businessObject.set('runner:kind', def.kind);
+    businessObject.name = def.kind;
+  }
+  if (def.type === 'run_bash_ps') businessObject.set('runner:shell', 'bash');
+  return elementFactory.createShape({ type: def.bpmnType, businessObject });
+}
+
+class RunnerPaletteProvider {
+  static $inject = [
+    'palette',
+    'create',
+    'elementFactory',
+    'bpmnFactory',
+    'handTool',
+    'globalConnect',
+    'config.runner',
+  ];
+
+  constructor(
+    palette: any,
+    private create: any,
+    private elementFactory: any,
+    private bpmnFactory: any,
+    private handTool: any,
+    private globalConnect: any,
+    private config: RunnerConfig | undefined,
+  ) {
+    palette.registerProvider(this);
+  }
+
+  getPaletteEntries() {
+    const entries: Record<string, unknown> = {
+      'hand-tool': {
+        group: 'tools',
+        className: 'bpmn-icon-hand-tool',
+        title: 'Hand tool',
+        action: { click: (e: Event) => this.handTool.activateHand(e) },
+      },
+      'global-connect-tool': {
+        group: 'tools',
+        className: 'bpmn-icon-connection-multi',
+        title: 'Connect',
+        action: { click: (e: Event) => this.globalConnect.start(e) },
+      },
+    };
+    for (const def of allowedTypes(this.config)) {
+      const start = (e: Event) =>
+        this.create.start(e, createShape(this.elementFactory, this.bpmnFactory, def));
+      entries['create.' + def.type] = {
+        group: 'runner',
+        className: def.icon,
+        title: def.title,
+        action: { dragstart: start, click: start },
+      };
+    }
+    return entries;
+  }
+}
+
+class RunnerContextPadProvider {
+  static $inject = [
+    'contextPad',
+    'create',
+    'elementFactory',
+    'bpmnFactory',
+    'autoPlace',
+    'config.runner',
+  ];
+
+  constructor(
+    contextPad: any,
+    private create: any,
+    private elementFactory: any,
+    private bpmnFactory: any,
+    private autoPlace: any,
+    private config: RunnerConfig | undefined,
+  ) {
+    // Lower priority than the default provider (1000) so we run after it and can trim its entries.
+    contextPad.registerProvider(500, this);
+  }
+
+  getContextPadEntries(element: any) {
+    return (entries: Record<string, unknown>) => {
+      const kept: Record<string, unknown> = {};
+      for (const key of ['connect', 'delete']) {
+        if (entries[key]) kept[key] = entries[key];
+      }
+      if (
+        element.type === 'label' ||
+        !is(element, 'bpmn:FlowNode') ||
+        is(element, 'bpmn:EndEvent')
+      ) {
+        return kept;
+      }
+      for (const def of allowedTypes(this.config).filter((t) => t.type !== 'start')) {
+        const shape = () => createShape(this.elementFactory, this.bpmnFactory, def);
+        kept['append.' + def.type] = {
+          group: 'model',
+          className: def.icon,
+          title: 'Append ' + def.title,
+          action: {
+            click: () => this.autoPlace.append(element, shape()),
+            dragstart: (e: Event) => this.create.start(e, shape(), { source: element }),
+          },
+        };
+      }
+      return kept;
+    };
+  }
+}
+
+export const runnerModule = {
+  __init__: ['paletteProvider', 'runnerContextPadProvider'],
+  // Replacing the built-in `paletteProvider` drops all default palette entries.
+  paletteProvider: ['type', RunnerPaletteProvider],
+  runnerContextPadProvider: ['type', RunnerContextPadProvider],
+};
