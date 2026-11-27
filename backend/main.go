@@ -2,18 +2,21 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -68,16 +71,38 @@ func main() {
 		fatal("load users", err)
 	}
 	go sampleCPU(cpuSampleEvery)
+	// SIGINT and SIGTERM (./stop.sh) cancel ctx: the scheduler stops and its runs are cancelled.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	sched := newScheduler(store, auth)
+	schedDone := make(chan struct{})
+	go func() {
+		sched.run(ctx)
+		close(schedDone)
+	}()
 	addr := env("ADDR", "127.0.0.1:8080")
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           routes(store, auth, env("STATIC_DIR", "../frontend/dist/frontend/browser")),
+		Handler:           routes(store, auth, sched, env("STATIC_DIR", "../frontend/dist/frontend/browser")),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		// No WriteTimeout: a run finishes inside its request and may take minutes.
 	}
+	go func() {
+		<-ctx.Done()
+		// Short, as stop.sh kills the server after 5 s; runs inside requests end with the process.
+		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(sctx); err != nil {
+			slog.Warn("shutdown: requests were still open", "err", err)
+		}
+	}()
 	slog.Info("listening", "addr", "http://"+addr, "dataDir", dataDir, "level", level)
-	fatal("server stopped", srv.ListenAndServe())
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		fatal("server stopped", err)
+	}
+	<-schedDone
+	slog.Info("server stopped")
 }
 
 // statusWriter records the status and, set by Auth.require, the user of a request for the request log.
@@ -114,8 +139,8 @@ func logRequests(next http.Handler) http.Handler {
 	})
 }
 
-func routes(s *Store, a *Auth, staticDir string) http.Handler {
-	h := &api{s: s, a: a}
+func routes(s *Store, a *Auth, sched *scheduler, staticDir string) http.Handler {
+	h := &api{s: s, a: a, sched: sched}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/login", h.login)
 	mux.HandleFunc("POST /api/logout", h.logout)
@@ -163,8 +188,9 @@ func spa(dir string) http.Handler {
 }
 
 type api struct {
-	s *Store
-	a *Auth
+	s     *Store
+	a     *Auth
+	sched *scheduler
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -260,10 +286,11 @@ func (h *api) listProcesses(w http.ResponseWriter, r *http.Request) {
 		ID      string      `json:"id"`
 		Name    string      `json:"name"`
 		LastRun *RunSummary `json:"lastRun"`
+		NextRun *time.Time  `json:"nextRun"` // the next scheduled run; null without an enabled timer
 	}
 	out := make([]item, len(list))
 	for i, p := range list {
-		out[i] = item{p.ID, p.Name, last[p.ID]}
+		out[i] = item{p.ID, p.Name, last[p.ID], h.sched.nextRun(p.ID)}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -306,7 +333,8 @@ func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, b
 			}
 		}
 	}
-	// Only direct scripts count here; scripts reached through call_process are checked when the process runs.
+	// Only direct scripts count here; scripts reached through call_process or for_each are checked when the
+	// process runs.
 	if g.HasScript() && currentUser(r).Role != "admin" {
 		httpError(w, http.StatusForbidden, "only admins may save processes with a run_bash_ps step")
 		return p, false
@@ -314,7 +342,8 @@ func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, b
 	return p, true
 }
 
-// reachesScript reports whether g, or a process it reaches through call_process, has a run_bash_ps step.
+// reachesScript reports whether g, or a process it reaches through call_process or for_each, has a
+// run_bash_ps step.
 // Missing or invalid callees are skipped: the engine fails the run when it reaches them.
 func reachesScript(s *Store, g *Graph) (bool, error) {
 	seen := map[string]bool{} // cycle protection: each process is read once
@@ -348,7 +377,7 @@ func (h *api) createProcess(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p, err := h.s.CreateProcess(p.Name, p.XML)
+	p, err := h.s.CreateProcess(p.Name, p.XML, currentUser(r).Username)
 	if err != nil {
 		internalError(w, err)
 		return
@@ -370,7 +399,7 @@ func (h *api) updateProcess(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p.ID = r.PathValue("id")
+	p.ID, p.SavedBy = r.PathValue("id"), currentUser(r).Username
 	if err := h.s.UpdateProcess(p); err != nil {
 		storeError(w, err)
 		return

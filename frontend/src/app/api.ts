@@ -12,11 +12,15 @@ export interface ProcessSummary {
   id: string;
   name: string;
   lastRun: { id: string; status: RunStatus; startedAt: string } | null;
+  /** The next scheduled run of an enabled timer process. */
+  nextRun: string | null;
 }
 export interface Process {
   id: string;
   name: string;
   xml: string;
+  /** The user who last saved it; scheduled runs run as this user. */
+  savedBy: string;
 }
 export interface Step {
   nodeId: string;

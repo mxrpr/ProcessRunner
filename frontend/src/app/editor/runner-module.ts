@@ -1,4 +1,4 @@
-// bpmn-js module: palette and context pad limited to our 13 element types.
+// bpmn-js module: palette and context pad limited to our element types.
 // diagram-js services are untyped (`any`) in bpmn-js's own typings, so they are typed loosely here too.
 import { is } from 'bpmn-js/lib/util/ModelUtil';
 import { hasParams, RUNNER_TYPES, RunnerTypeDef } from './runner-types';
@@ -12,13 +12,19 @@ function allowedTypes(config: RunnerConfig | undefined): RunnerTypeDef[] {
   return RUNNER_TYPES.filter((t) => t.type !== 'run_bash_ps' || config?.allowScript);
 }
 
-/** Creates the shape for one of our types; if/else get runner:kind and a visible label, scripts default to bash,
- * elements with parameters an empty runner:io. */
-function createShape(elementFactory: any, bpmnFactory: any, def: RunnerTypeDef) {
+/** Creates the shape for one of our types; kinded types get runner:kind and a visible label, a timer start its
+ * bpmn:TimerEventDefinition (the schedule is set in the panel), scripts default to bash, elements with parameters
+ * an empty runner:io. */
+export function createShape(elementFactory: any, bpmnFactory: any, def: RunnerTypeDef) {
   const businessObject = bpmnFactory.create(def.bpmnType);
   if (def.kind) {
     businessObject.set('runner:kind', def.kind);
     businessObject.name = def.kind;
+  }
+  if (def.timer) {
+    const timer = bpmnFactory.create('bpmn:TimerEventDefinition');
+    timer.$parent = businessObject;
+    businessObject.eventDefinitions = [timer];
   }
   if (def.type === 'run_bash_ps') businessObject.set('runner:shell', 'bash');
   // An empty runner:io marks the new form: nothing is saved until the user maps it.
@@ -119,7 +125,7 @@ class RunnerContextPadProvider {
       ) {
         return kept;
       }
-      for (const def of allowedTypes(this.config).filter((t) => t.type !== 'start')) {
+      for (const def of allowedTypes(this.config).filter((t) => t.bpmnType !== 'bpmn:StartEvent')) {
         const shape = () => createShape(this.elementFactory, this.bpmnFactory, def);
         kept['append.' + def.type] = {
           group: 'model',

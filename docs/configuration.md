@@ -8,10 +8,11 @@
 - [Email: receiving (IMAP)](#email-receiving-imap)
 - [AI](#ai)
 - [HTTP requests](#http-requests)
+- [Timers / schedules](#timers--schedules)
 - [Logging](#logging)
 
 Most configuration is per process, in the editor's **Process settings**. To see them, click the empty canvas so
-nothing is selected. Each section (SMTP, IMAP, AI, Logging) is a card that opens on click.
+nothing is selected. Each section (SMTP, IMAP, AI, Logging, Timer) is a card that opens on click.
 Passwords and API keys are never typed into a process. An admin stores them on the **Secrets** page, and
 the process settings only pick a secret by name.
 
@@ -126,6 +127,47 @@ appears in the run log, the process log, errors or data; a response that echoes 
 
 Editors can send requests to any URL the server can reach, including services on the server's own network
 (like the AI base URL). Run the server where that is acceptable.
+
+## Timers / schedules
+
+A process starts on a schedule when its start element is a **Timer start** (a `bpmn:StartEvent` with a
+`bpmn:timerEventDefinition`, drawn with a clock) and its schedule is switched on. A process still has exactly one
+start element, and **Run** starts a timer process by hand as before.
+
+**Schedule:** select the timer start and fill in **Schedule** (stored as the text of `bpmn:timeCycle`):
+
+| Schedule | Meaning |
+|---|---|
+| `30s`, `10m`, `1h`, `2h30m` | an interval in Go duration syntax, at least `30s`; the first run is one interval after the schedule is switched on (or the server starts) |
+| `*/5 * * * *` | cron: minute, hour, day of month, month, day of week, in the server's local time |
+
+Cron fields take `*`, a number, a list `1,15,30`, a range `9-17` and a step `*/15`, `9-17/2` or `5/10` (from 5 to
+the end). Minute 0-59, hour 0-23, day of month 1-31, month 1-12, day of week 0-7 (0 and 7 are Sunday). When both day
+fields are set (neither starts with `*`), a day that matches either one fires, as in cron: `0 0 13 * 5` runs on the
+13th and on every Friday. Examples: `0 8 * * 1-5` (8:00 on weekdays), `*/15 * * * *` (every quarter hour),
+`30 6 1 * *` (6:30 on the 1st). Names (`MON`, `JAN`) and `@daily` are not supported. A schedule that does not
+parse, an interval under 30 s and a date that never comes (`0 0 30 2 *`) are rejected on save.
+
+**Switching it on:** **Process settings → Timer → Enable schedule** (`timerEnabled`, `false` by default, so a new
+or imported timer process does not start by itself). The Processes page and the dashboard show the **Next run**
+(`nextRun` in `GET /api/processes`, `null` when the process has no enabled timer).
+
+**How runs start:** the server checks once a second. A process is read again within a second after it is saved
+or deleted; when it changed, its next run counts from then. A firing is skipped (warning in the server log) while
+the previous scheduled run of the same process is still running. Firings missed while the server was down are
+not made up. A scheduled run runs in the background with `startedBy` = `scheduler:<username>`, is listed
+under Running processes and in the runs like any other run, and is stopped after 1 hour or when the server shuts
+down.
+
+**Permissions:** every save records the user who saved the process (`savedBy`, shown in `GET
+/api/processes/{id}`). A scheduled run runs with that user's **current** role, read when it fires:
+
+- if the user no longer exists, or is a viewer, the run is skipped;
+- if the user is not an admin and the process reaches a `run_bash_ps` step (also through `call_process` or
+  `for_each`), the run is skipped;
+- it never runs as admin on behalf of someone else. An admin who re-saves the process makes it run as that admin.
+
+Skipped runs are logged at warn in the server log, with the reason.
 
 ## Logging
 

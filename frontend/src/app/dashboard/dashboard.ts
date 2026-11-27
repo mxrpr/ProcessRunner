@@ -143,6 +143,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
           <tr>
             <th>Name</th>
             <th>Last run</th>
+            <th>Next run</th>
             <th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
@@ -164,6 +165,13 @@ const REQUEST_TIMEOUT_MS = 10_000;
                   <span class="muted">never</span>
                 }
               </td>
+              <td>
+                @if (p.nextRun) {
+                  {{ p.nextRun | date: 'medium' }}
+                } @else {
+                  <span class="muted">-</span>
+                }
+              </td>
               <td class="actions">
                 <a class="btn btn-secondary btn-sm" [routerLink]="['/processes', p.id]">Open</a>
                 @if (api.canEdit()) {
@@ -180,7 +188,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
             </tr>
           } @empty {
             <tr>
-              <td colspan="3" class="empty">No processes yet.</td>
+              <td colspan="4" class="empty">No processes yet.</td>
             </tr>
           }
         </tbody>

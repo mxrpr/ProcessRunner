@@ -1,12 +1,16 @@
-// Mapping between our 13 element types and BPMN elements (see README "Elements").
+// Mapping between our element types and BPMN elements (see README "Elements").
 export type RunnerType =
   | 'start'
+  /** A start event with a timer definition; the backend's type is start. */
+  | 'timer_start'
   | 'stop'
   | 'if'
   | 'else'
+  | 'switch'
   | 'send_mail'
   | 'run_bash_ps'
   | 'call_process'
+  | 'for_each'
   | 'receive_mail'
   | 'ai_prompt'
   | 'http_request'
@@ -27,7 +31,9 @@ export interface InputDef {
 export interface RunnerTypeDef {
   type: RunnerType;
   bpmnType: string;
-  kind?: 'if' | 'else' | 'ai' | 'http' | 'set' | 'transform' | 'wait';
+  kind?: 'if' | 'else' | 'switch' | 'ai' | 'http' | 'set' | 'transform' | 'wait' | 'foreach';
+  /** A start event with a bpmn:TimerEventDefinition. */
+  timer?: boolean;
   icon: string;
   title: string;
   /** Settings that are not data, edited as runner:* attributes. */
@@ -35,13 +41,13 @@ export interface RunnerTypeDef {
   // Parameters, mapped in runner:io (README "Parameters"; the backend has the same list in io.go).
   inputs: InputDef[];
   outputs: string[];
-  /** User-named inputs: env vars of a script, callee data keys of a call. */
+  /** User-named inputs: env vars of a script, callee data keys of a call or for_each. */
   extraInputs?: boolean;
-  /** User-named outputs: callee data keys of a call. */
+  /** User-named outputs: callee data keys of a call or for_each. */
   extraOutputs?: boolean;
   /** kv:<name> and kv:* outputs from the key=value lines of the output text. */
   kv?: boolean;
-  /** User-named outputs <prefix><name> picked from the result: http_request's json: and header:. */
+  /** User-named outputs <prefix><name> picked from the result: http_request's json: and header:, for_each's collect:. */
   outputPrefixes?: string[];
   /** Each input is written to the data key of its name, in order, with the extra source calc; no outputs. */
   assign?: boolean;
@@ -60,6 +66,16 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     icon: 'bpmn-icon-start-event-none',
     title: 'Start',
     fields: [],
+    inputs: [],
+    outputs: [],
+  },
+  {
+    type: 'timer_start',
+    bpmnType: 'bpmn:StartEvent',
+    timer: true,
+    icon: 'bpmn-icon-start-event-timer',
+    title: 'Timer start',
+    fields: ['timeCycle'],
     inputs: [],
     outputs: [],
   },
@@ -90,6 +106,16 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     title: 'Else (optional condition = else-if)',
     fields: [],
     inputs: [{ ...CONDITION, label: 'Condition (optional: else-if)' }],
+    outputs: [],
+  },
+  {
+    type: 'switch',
+    bpmnType: 'bpmn:ExclusiveGateway',
+    kind: 'switch',
+    icon: 'bpmn-icon-gateway-complex',
+    title: 'Switch (first true branch, else the default)',
+    fields: [],
+    inputs: [],
     outputs: [],
   },
   {
@@ -126,6 +152,19 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     outputs: [],
     extraInputs: true,
     extraOutputs: true,
+  },
+  {
+    type: 'for_each',
+    bpmnType: 'bpmn:ServiceTask',
+    kind: 'foreach',
+    icon: 'bpmn-icon-sequential-mi-marker',
+    title: 'For each (call a process per item)',
+    fields: ['process', 'separator', 'itemKey', 'indexKey', 'maxItems'],
+    inputs: [{ name: 'items', label: 'Items (JSON array, lines or commas)', rows: 3 }],
+    outputs: ['count'],
+    extraInputs: true,
+    extraOutputs: true,
+    outputPrefixes: ['collect:'],
   },
   {
     type: 'receive_mail',
@@ -224,7 +263,18 @@ interface BusinessObject {
 export function runnerTypeOf(bo: BusinessObject | undefined): RunnerTypeDef | undefined {
   if (!bo) return undefined;
   const kind = KINDED.has(bo.$type) ? bo.get('runner:kind') : undefined;
-  return RUNNER_TYPES.find((t) => t.bpmnType === bo.$type && t.kind === kind);
+  const timer = !!timerDefinition(bo);
+  return RUNNER_TYPES.find(
+    (t) => t.bpmnType === bo.$type && t.kind === kind && !!t.timer === timer,
+  );
+}
+
+/** The bpmn:TimerEventDefinition of a start event, which holds its schedule in timeCycle. */
+export function timerDefinition<T extends BusinessObject>(bo: T): T | undefined {
+  if (bo.$type !== 'bpmn:StartEvent') return undefined;
+  return (bo.get('eventDefinitions') as T[] | undefined)?.find(
+    (d) => d.$type === 'bpmn:TimerEventDefinition',
+  );
 }
 
 /** Diagram a new process starts from: one start event. */

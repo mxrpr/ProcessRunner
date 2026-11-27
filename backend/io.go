@@ -14,10 +14,11 @@ type ioSpec struct {
 	// raw is the input passed on as written, without ${key} expansion and only from text: the script
 	// (data reaches it through env vars) and the condition (evalCond expands each operand).
 	raw      string
-	extraIn  bool // user-named inputs: env vars of a script, callee data keys of a call
-	extraOut bool // user-named outputs: callee data keys of a call
+	extraIn  bool // user-named inputs: env vars of a script, callee data keys of a call or for_each
+	extraOut bool // user-named outputs: callee data keys of a call or for_each
 	kv       bool // kv:<name> and kv:* outputs from the key=value lines of the output text
-	// outPrefixes are user-named outputs <prefix><name> picked from the result (http_request's json: and header:).
+	// outPrefixes are user-named outputs <prefix><name> picked from the result (http_request's json: and
+	// header:, for_each's collect:).
 	outPrefixes []string
 	// assign: each input is written to the data key of its name, in order (later inputs see the earlier
 	// values), with the extra source calc. No mapped outputs.
@@ -32,6 +33,8 @@ var ioSpecs = map[string]ioSpec{
 	"receive_mail": {in: []string{"from", "subject"}, out: []string{"from", "subject", "body", "date"}},
 	"ai_prompt":    {in: []string{"system", "prompt"}, out: []string{"reply"}, kv: true},
 	"call_process": {extraIn: true, extraOut: true},
+	"for_each": {in: []string{"items"}, out: []string{"count"}, extraIn: true, extraOut: true,
+		outPrefixes: []string{"collect:"}},
 	"http_request": {in: []string{"url", "method", "headers", "body"}, out: []string{"status", "body"},
 		outPrefixes: []string{"json:", "header:"}},
 	"set_data":  {extraIn: true, assign: true},

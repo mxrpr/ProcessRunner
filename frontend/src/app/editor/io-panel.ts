@@ -1,4 +1,4 @@
-import { Component, computed, input, output, signal } from '@angular/core';
+import { Component, computed, input, linkedSignal, output, signal } from '@angular/core';
 import { InputDef, RunnerTypeDef } from './runner-types';
 import { Io, IoIn, KEY_RE, setFixedOutput, setInput, setOutputAt } from './runner-io';
 
@@ -137,10 +137,10 @@ interface OutputRow {
       }
       @if ((def().kv || def().extraOutputs || def().outputPrefixes) && !disabled()) {
         <div class="row io-add">
-          @if (def().outputPrefixes; as prefixes) {
+          @if (prefixes().length) {
             <select aria-label="New output kind" (change)="setPrefix($event)">
-              @for (p of prefixes; track p) {
-                <option [value]="p" [selected]="p === prefix()">{{ p }}</option>
+              @for (p of prefixes(); track p) {
+                <option [value]="p" [selected]="p === prefix()">{{ p || 'callee key' }}</option>
               }
             </select>
           }
@@ -208,18 +208,23 @@ export class IoPanel {
   protected saveAll = computed(() => this.io().out.some((o) => o.name === 'kv:*'));
 
   protected extraInHint = computed(() => {
-    if (this.def().type === 'call_process') return 'key in the called process';
+    if (this.def().type === 'call_process' || this.def().type === 'for_each')
+      return 'key in the called process';
     return this.def().assign ? 'data key to set' : 'name (env RUNNER_<NAME>)';
   });
 
-  /** The prefix of the next prefixed output (json: or header:), picked in the add row. */
-  protected prefix = signal('json:');
+  /** The kinds of a new output: the prefixes, plus '' (a callee key) when the type also has user-named outputs. */
+  protected prefixes = computed(() => {
+    const d = this.def();
+    return d.outputPrefixes ? [...(d.extraOutputs ? [''] : []), ...d.outputPrefixes] : [];
+  });
+
+  /** The prefix of the next output (json:, header:, collect: or ''), picked in the add row. */
+  protected prefix = linkedSignal(() => this.prefixes()[0] ?? '');
 
   protected addOutHint = computed(() => {
-    const d = this.def();
-    if (d.kv) return 'key of a key=value line';
-    if (!d.outputPrefixes) return 'key in the called process';
-    return this.prefix() === 'json:' ? 'path, e.g. items.0.id' : 'header name, e.g. ETag';
+    if (this.def().kv) return 'key of a key=value line';
+    return OUT_HINTS[this.prefix()];
   });
 
   protected setPrefix(event: Event) {
@@ -276,7 +281,7 @@ export class IoPanel {
   protected addOutput(field: HTMLInputElement) {
     const n = field.value.trim();
     if (!KEY_RE.test(n)) return this.error.set(badName(n));
-    const prefix = this.def().kv ? 'kv:' : this.def().outputPrefixes ? this.prefix() : '';
+    const prefix = this.def().kv ? 'kv:' : this.prefix();
     const name = prefix + n;
     const out = this.io().out;
     if (prefix && out.some((o) => o.name === name))
@@ -287,6 +292,13 @@ export class IoPanel {
     this.emit({ ...this.io(), out: [...out, { name, key }] });
   }
 }
+
+const OUT_HINTS: Record<string, string> = {
+  '': 'key in the called process',
+  'json:': 'path, e.g. items.0.id',
+  'header:': 'header name, e.g. ETag',
+  'collect:': 'callee key, collected into a JSON array',
+};
 
 function badName(name: string): string {
   return `"${name}" is not a valid name: 1-64 characters of A-Z a-z 0-9 _ . -`;

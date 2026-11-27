@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -20,13 +21,23 @@ const (
 type Node struct {
 	ID   string
 	Name string
-	Type string // start, stop, if, else, send_mail, run_bash_ps, call_process, receive_mail, ai_prompt,
-	// http_request, set_data, transform, wait
+	Type string // start, stop, if, else, switch, send_mail, run_bash_ps, call_process, for_each, receive_mail,
+	// ai_prompt, http_request, set_data, transform, wait
 	Attrs map[string]string
 	Out   []string
+	// Branches are the outgoing flows of a switch in evaluation order, the default last; Out has their targets
+	// in the same order.
+	Branches []Branch
 	// Inputs and Outputs are the parameter mapping from runner:io, or converted from the old attributes.
 	Inputs  []ioIn
 	Outputs []ioOut
+}
+
+// Branch is an outgoing flow of a switch: its runner:condition and runner:order, or the gateway's default.
+type Branch struct {
+	ID, Name, Target, Cond string
+	Order                  int
+	Default                bool
 }
 
 // ioIn is one input of an element: Source "data" (Value is a data key) or "text" (Value is a literal
@@ -57,7 +68,8 @@ func (n *Node) input(name string) ioIn {
 type Graph struct {
 	Nodes    map[string]*Node
 	Start    string
-	Settings map[string]string // runner attributes of bpmn:process (SMTP, IMAP, AI, log)
+	Settings map[string]string // runner attributes of bpmn:process (SMTP, IMAP, AI, log, timer)
+	Timer    schedule          // the timer start event's schedule; nil without one
 }
 
 // secretSettings are the process settings that name a secret.
@@ -79,11 +91,11 @@ func (g *Graph) Secrets() []string {
 	return names
 }
 
-// Calls returns the ids of the processes g calls.
+// Calls returns the ids of the processes g calls, through call_process and for_each.
 func (g *Graph) Calls() []string {
 	var ids []string
 	for _, n := range g.Nodes {
-		if n.Type == "call_process" {
+		if n.Type == "call_process" || n.Type == "for_each" {
 			ids = append(ids, n.Attrs["process"])
 		}
 	}
@@ -105,7 +117,11 @@ type xmlElem struct {
 	Name      string     `xml:"name,attr"`
 	SourceRef string     `xml:"sourceRef,attr"`
 	TargetRef string     `xml:"targetRef,attr"`
+	Default   string     `xml:"default,attr"` // a gateway's default flow
 	Attrs     []xml.Attr `xml:",any,attr"`
+	Timers    []struct {
+		Cycle string `xml:"http://www.omg.org/spec/BPMN/20100524/MODEL timeCycle"`
+	} `xml:"http://www.omg.org/spec/BPMN/20100524/MODEL timerEventDefinition"`
 	// Only runner:io is read from bpmn:extensionElements; anything else in it is ignored.
 	Ext []struct {
 		IO []xmlIO `xml:"http://bpmn-runner/schema/1.0 io"`
@@ -137,7 +153,8 @@ var bpmnTypes = map[string]string{
 }
 
 // serviceKinds maps the runner:kind of a serviceTask to its type.
-var serviceKinds = map[string]string{"ai": "ai_prompt", "http": "http_request", "set": "set_data", "transform": "transform", "wait": "wait"}
+var serviceKinds = map[string]string{"ai": "ai_prompt", "http": "http_request", "set": "set_data", "transform": "transform",
+	"wait": "wait", "foreach": "for_each"}
 
 // ignored are BPMN children of a process that carry no behaviour.
 var ignored = map[string]bool{"documentation": true, "extensionElements": true, "textAnnotation": true, "association": true}
@@ -159,6 +176,7 @@ func parseBPMN(src string) (*Graph, error) {
 		return nil, fmt.Errorf("process settings: %w", err)
 	}
 	var flows []xmlElem
+	defaults := map[string]string{} // gateway id -> its default flow id
 	for _, e := range d.Processes[0].Elems {
 		if e.XMLName.Space != bpmnNS || ignored[e.XMLName.Local] {
 			continue
@@ -177,20 +195,28 @@ func parseBPMN(src string) (*Graph, error) {
 		n := &Node{ID: e.ID, Name: e.Name, Type: typ, Attrs: runnerAttrs(e.Attrs)}
 		if typ == "service" {
 			if n.Type = serviceKinds[n.Attrs["kind"]]; n.Type == "" {
-				return nil, fmt.Errorf("service task %s needs runner:kind ai, http, set, transform or wait", e.ID)
+				return nil, fmt.Errorf("service task %s needs runner:kind ai, http, set, transform, wait or foreach", e.ID)
 			}
 		}
 		if typ == "gateway" {
 			n.Type = n.Attrs["kind"]
-			if n.Type != "if" && n.Type != "else" {
-				return nil, fmt.Errorf("exclusive gateway %s needs runner:kind \"if\" or \"else\"", e.ID)
+			if n.Type != "if" && n.Type != "else" && n.Type != "switch" {
+				return nil, fmt.Errorf("exclusive gateway %s needs runner:kind \"if\", \"else\" or \"switch\"", e.ID)
 			}
+			defaults[n.ID] = e.Default
 		}
 		if typ == "start" {
 			if g.Start != "" {
 				return nil, errors.New("process has more than one start event")
 			}
 			g.Start = n.ID
+			if len(e.Timers) > 0 {
+				sc, err := parseSchedule(e.Timers[0].Cycle)
+				if err != nil {
+					return nil, fmt.Errorf("timer start %q: %w", label(n), err)
+				}
+				g.Timer = sc
+			}
 		}
 		var ios []xmlIO
 		for _, x := range e.Ext {
@@ -210,6 +236,15 @@ func parseBPMN(src string) (*Graph, error) {
 			return nil, fmt.Errorf("sequence flow %s must connect two supported elements", f.ID)
 		}
 		src.Out = append(src.Out, dst.ID)
+		if src.Type == "switch" {
+			a := runnerAttrs(f.Attrs)
+			order, err := strconv.Atoi(cmp.Or(a["order"], "0"))
+			if err != nil {
+				return nil, fmt.Errorf("switch %q: order of flow %s must be a whole number, not %q", label(src), f.ID, a["order"])
+			}
+			src.Branches = append(src.Branches, Branch{ID: f.ID, Name: f.Name, Target: dst.ID, Cond: a["condition"],
+				Order: order, Default: f.ID != "" && f.ID == defaults[src.ID]})
+		}
 	}
 	stops := 0
 	for _, n := range g.Nodes {
@@ -237,12 +272,13 @@ func runnerAttrs(attrs []xml.Attr) map[string]string {
 }
 
 var settingValues = map[string][]string{
-	"smtpTLS":    {"starttls", "tls", "none"},
-	"imapTLS":    {"tls", "starttls", "none"},
-	"aiProvider": {"claude", "openai"},
-	"aiFallback": {"true", "false"},
-	"logEnabled": {"true", "false"},
-	"logLevel":   {"debug", "info", "warn", "error"},
+	"smtpTLS":      {"starttls", "tls", "none"},
+	"imapTLS":      {"tls", "starttls", "none"},
+	"aiProvider":   {"claude", "openai"},
+	"aiFallback":   {"true", "false"},
+	"logEnabled":   {"true", "false"},
+	"logLevel":     {"debug", "info", "warn", "error"},
+	"timerEnabled": {"true", "false"},
 }
 
 // checkSettings checks the format of the process settings; whether named secrets exist is checked
@@ -386,6 +422,27 @@ func checkNode(g *Graph, n *Node) error {
 			return fmt.Errorf("process must be a process id (1-64 characters of a-z 0-9 -), not %q", n.Attrs["process"])
 		}
 		return wantOut(n, 1)
+	case "switch":
+		return checkSwitch(n)
+	case "for_each":
+		if !idRe.MatchString(n.Attrs["process"]) {
+			return fmt.Errorf("process must be a process id (1-64 characters of a-z 0-9 -), not %q", n.Attrs["process"])
+		}
+		if n.input("items").Name == "" {
+			return errors.New("input items is not set")
+		}
+		for _, k := range []string{"itemKey", "indexKey"} {
+			if v, ok := n.Attrs[k]; ok && !keyRe.MatchString(v) {
+				return fmt.Errorf("%s %q must be 1-64 characters of A-Z a-z 0-9 _ . -", k, v)
+			}
+		}
+		if cmp.Or(n.Attrs["itemKey"], "item") == cmp.Or(n.Attrs["indexKey"], "index") {
+			return errors.New("itemKey and indexKey must differ")
+		}
+		if err := checkInt(n.Attrs, "maxItems", 1, maxForEachItems); err != nil {
+			return err
+		}
+		return wantOut(n, 1)
 	case "if", "else":
 		if n.Type == "else" && n.input("condition").Value == "" {
 			return wantOut(n, 1)
@@ -403,6 +460,46 @@ func checkNode(g *Graph, n *Node) error {
 		if a {
 			n.Out[0], n.Out[1] = n.Out[1], n.Out[0]
 		}
+	}
+	return nil
+}
+
+// checkSwitch checks a switch on save and puts its branches (and Out) in evaluation order: by order, ties
+// in document order, the default last.
+func checkSwitch(n *Node) error {
+	if len(n.Out) < 2 {
+		return fmt.Errorf("needs at least 2 outgoing flows, has %d", len(n.Out))
+	}
+	defaults := 0
+	for _, b := range n.Branches {
+		name := cmp.Or(b.Name, b.ID)
+		switch {
+		case b.Default && b.Cond != "":
+			return fmt.Errorf("the default flow %s must not have a condition", name)
+		case b.Default:
+			defaults++
+		case b.Cond == "":
+			return fmt.Errorf("flow %s needs a condition, or must be the default flow", name)
+		default:
+			if _, err := parseCond(b.Cond); err != nil {
+				return fmt.Errorf("flow %s: %w", name, err)
+			}
+		}
+	}
+	if defaults != 1 {
+		return errors.New("exactly one outgoing flow must be the default flow (the gateway's default attribute)")
+	}
+	slices.SortStableFunc(n.Branches, func(a, b Branch) int {
+		if a.Default != b.Default {
+			if a.Default {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(a.Order, b.Order)
+	})
+	for i, b := range n.Branches {
+		n.Out[i] = b.Target
 	}
 	return nil
 }

@@ -5,7 +5,8 @@ Draw a process in the browser with BPMN shapes, and the server runs it step by s
 - [General overview](#general-overview)
 - [Installation from source](#installation-from-source)
 - [Installation from Docker](#installation-from-docker)
-- [How to configure](#how-to-configure): server, sending email (SMTP), receiving email (IMAP), AI, HTTP requests, logging
+- [How to configure](#how-to-configure): server, sending email (SMTP), receiving email (IMAP), AI, HTTP requests, timers,
+  logging
 - [Examples](#examples)
 - [How to add new elements to the UI](#how-to-add-new-elements-to-the-ui)
 - [Reference](#reference)
@@ -22,12 +23,15 @@ element in the editor.
 | Element | What it does |
 |---|---|
 | start / stop | where a process begins and ends |
+| timer start | start the process on a schedule: every `10m`, or cron such as `*/15 * * * *` |
 | if / else | branch on a condition such as `${usage} > 80`; chain `else` elements for else-if |
+| switch | multi-way branch: the first outgoing flow whose condition is true, else the default flow |
 | run_bash_ps | run a bash or PowerShell script; map stdout, stderr, the exit code and `key=value` lines to data (admin only) |
 | send_mail | send an email through SMTP |
 | receive_mail | wait for a matching unread email in an IMAP inbox |
 | ai_prompt | send a prompt to Claude or to any OpenAI-compatible model (OpenAI, Ollama, LM Studio, vLLM...) |
 | call_process | run another process, passing data in and copying results back |
+| for_each | run another process once per item of a list (JSON array, lines or commas) and collect the results |
 | http_request | call an HTTP API; map the status, the body, response headers and JSON values to data |
 | set_data | set data values from text, other data values or calculations such as `${price} * ${qty}` |
 | transform | change a value: pick from JSON, regex, split, replace, upper/lower case, trim, length |
@@ -50,7 +54,7 @@ Architecture:
 - `frontend/`: Angular UI with the [bpmn-js](https://bpmn.io) modeler. The server serves the built UI too.
 
 Everything is stored as JSON/XML files; there is no database. A run executes inside the HTTP request that
-started it.
+started it; a scheduled run (timer start) runs in the background.
 
 ## Installation from source
 
@@ -117,6 +121,8 @@ The full guide is in [docs/configuration.md](docs/configuration.md):
 - [Email: receiving (IMAP)](docs/configuration.md#email-receiving-imap): settings for `receive_mail`
 - [AI](docs/configuration.md#ai): Claude, OpenAI and local models (Ollama, LM Studio) for `ai_prompt`
 - [HTTP requests](docs/configuration.md#http-requests): API keys for `http_request`, bound to the URL's origin
+- [Timers / schedules](docs/configuration.md#timers--schedules): schedule syntax, `timerEnabled`, and whose role a
+  scheduled run has (`savedBy`)
 - [Logging](docs/configuration.md#logging): server log and per-process logs
 
 ## Examples
@@ -145,8 +151,13 @@ python3 scripts/seed.py http://127.0.0.1:8080 admin '<password>'
 | 12 Set data: calculator | `set_data` with text and `calc` rows, each row seeing the ones before | `total=59.97`, `vat=16.1919`, `gross=76.1619`, `summary=3 items: 76.1619 incl. VAT` |
 | 13 Transform: parse text | a chain of `transform` steps: trim, regex, split, replace, upper, length, json | `id=4711`, `name=Alice`, `name_upper=ALICE`, `line_length=46`, `role=dev` |
 | 14 Wait: 5 second pause | `wait` between two `set_data` steps | `started=yes`, `waited=5`, `finished=yes` after 5 s |
+| 15 Switch: ticket router | `switch` with two conditions and a default branch | `priority=medium` gives `queue=normal` (`high` → `urgent`, anything else → `backlog`) |
+| 16 For each: double a list | `for_each` calling 05a once per item, with `collect:` and `count` | `items=1,2,3,4` gives `doubled_list=["2","4","6","8"]` (a JSON array of strings: data values are text) and `n=4` |
+| 17 Timer: heartbeat every minute (off by default) | timer start `1m`, then `set_data` with `calc` | each run: `beats` + 1, `last=alive`; turn on **Process settings → Timer → Enable schedule** |
+| 18 Scheduled disk check (off by default) | timer start `*/15 * * * *`, a script, a `switch` on the usage, an `if` and an HTTP POST | `level=ok`, `warning` (> 75 %) or `critical` (> 90 %); only warning and critical POST to `webhook_url`, and only when it is set |
 
-Examples 01–05 and 09 contain script steps, so only an admin can run them; 10–14 can be run by editors. To experiment, change the data on the
+Examples 01–05, 09, 16 and 18 contain script steps (16 calls 05a), so only an admin can run them; 10–15 and 17
+can be run by editors. 17 and 18 are seeded with the schedule off. To experiment, change the data on the
 editor's **Data** tab, for example `score=95` in 03 or `threshold=50` in 02, then run again.
 
 ## How to add new elements to the UI
@@ -159,11 +170,13 @@ the backend and frontend steps for a new element, and the security rules.
 ### Roles
 
 - `viewer`: read only.
-- `editor`: edit processes and their data, run processes without a `run_bash_ps` step (also none in a called process).
+- `editor`: edit processes and their data, run processes without a `run_bash_ps` step (also none in a process
+  called through `call_process` or `for_each`).
 - `admin`: everything, including saving and running processes with `run_bash_ps`, and managing users and secrets.
 
-`send_mail`, `receive_mail`, `ai_prompt`, `http_request`, `set_data`, `transform` and `wait` have no role
-restriction beyond `editor`.
+`send_mail`, `receive_mail`, `ai_prompt`, `http_request`, `set_data`, `transform`, `wait` and `switch` have no role
+restriction beyond `editor`. A scheduled run has the current role of the user who last saved the process, see
+[Timers / schedules](docs/configuration.md#timers--schedules).
 
 ### Data
 
@@ -182,12 +195,15 @@ What an element reads from and writes to the process data is its parameter mappi
 | Type | BPMN element | Settings |
 |---|---|---|
 | start | `bpmn:StartEvent` | |
+| timer start | `bpmn:StartEvent` with a `bpmn:timerEventDefinition` | the schedule in `bpmn:timeCycle`; process setting `timerEnabled` |
 | stop | `bpmn:EndEvent` | |
 | if | `bpmn:ExclusiveGateway runner:kind="if"` | two flows: the true target and an `else` |
 | else | `bpmn:ExclusiveGateway runner:kind="else"` | with a condition (else-if) two flows like `if`; without one a plain else, one flow |
+| switch | `bpmn:ExclusiveGateway runner:kind="switch"` | `default="<flowId>"` (standard BPMN); on each other outgoing `bpmn:SequenceFlow`: `runner:condition`, `runner:order` (optional) |
 | send_mail | `bpmn:SendTask` | |
 | run_bash_ps | `bpmn:ScriptTask` | `runner:shell` (`bash` default, or `pwsh`), `runner:timeoutSec` (default 30, max 3600) |
 | call_process | `bpmn:CallActivity` | `runner:process` (id of an existing process; it may call itself) |
+| for_each | `bpmn:ServiceTask runner:kind="foreach"` | `runner:process` (as for `call_process`), `runner:separator` (default `auto`), `runner:itemKey` (default `item`), `runner:indexKey` (default `index`), `runner:maxItems` (default 100, max 1000) |
 | receive_mail | `bpmn:ReceiveTask` | `runner:timeoutSec` (default 300, max 3600), `runner:pollSec` (default 10, min 2) |
 | ai_prompt | `bpmn:ServiceTask runner:kind="ai"` | `runner:timeoutSec` (default 120, max 3600) |
 | http_request | `bpmn:ServiceTask runner:kind="http"` | `runner:timeoutSec` (default 30, max 300), `runner:authSecret` (optional secret), `runner:authHeader` (default `Authorization`), `runner:authPrefix` (default `Bearer ` for `Authorization`, none for another header) |
@@ -209,6 +225,26 @@ What an element reads from and writes to the process data is its parameter mappi
   logs the copied-in values as inputs and the copied-back values as outputs. The called process's steps go
   into the same run log with the node id prefixed by the call's id (`call1/call2/node`). A failing called
   process fails the run. Calls nest at most 10 deep.
+- `switch` evaluates the conditions of its outgoing flows (same syntax as `if`) by `order` (a whole number,
+  unset is 0; equal orders in document order) and takes the first true one; when none is true it takes the
+  default flow. Evaluation stops at the first true condition, so a later one is not evaluated (and its unknown
+  `${key}` does not fail the step). Checked on save: at least 2 outgoing flows, exactly one of them the default
+  (the gateway's `default` attribute), every other flow has a condition that parses, the default has none, and
+  `order` is a whole number. The editor shows a flow's condition as its label while the flow has no name of its own.
+- `for_each` runs the called process once per item, each time like `call_process`: on its own data, nested in
+  the same run (node ids `each/0/node`, `each/1/node`, ...: the step id, the item's index, the callee's node), with
+  the depth limit and the step limit of the whole run. Before each iteration the extra inputs, the item (callee
+  key `itemKey`) and its index (`indexKey`, 0 = first) are written into the callee's data. `items` is split by
+  `separator`: `auto` (or empty) takes the elements of a JSON array (a string as it is, anything else as compact
+  JSON), else splits on newlines when the text has one, else on commas; any other separator splits on exactly
+  that text. Split items are trimmed and empty ones dropped. More items than `maxItems` fails the step. After each
+  iteration `collect:<key>` appends the callee's value of `key` (`null` when it has none); after the last one the
+  user-named outputs are copied back (the last value). A failing iteration fails the step (`item 2: ...`), and
+  nothing is copied back. With no items nothing runs: `count=0`, every `collect:` is `[]`, and the user-named
+  outputs are not copied. The permission rules of `call_process` apply.
+- A timer start starts the process on its schedule (`bpmn:timeCycle`: an interval such as `10m`, at least `30s`,
+  or a 5-field cron expression in the server's local time) when the process setting `timerEnabled` is `true`. The
+  schedule is checked on save. See [Timers / schedules](docs/configuration.md#timers--schedules).
 - `receive_mail` logs in to IMAP on every poll, searches INBOX for UNSEEN mail (plus the From and Subject
   "contains" filters), takes the oldest match and marks it `\Seen`. `from` is the address, `body` the text/plain
   part (or the raw mail when there is none; first 64 KiB), `date` RFC 3339 in UTC.
@@ -250,11 +286,13 @@ Each element has inputs and outputs, mapped per element in the editor's Inputs a
 | Element | Inputs | Outputs |
 |---|---|---|
 | if, else | `condition` (text only) | none (the result is in the step log) |
+| switch | none: the conditions are on the outgoing flows | none (the step log has each condition and result, and the flow taken) |
 | send_mail | `to`, `subject`, `body` | `status` (`sent`) |
 | run_bash_ps | `script` (text only, required), plus any user-named inputs → `RUNNER_<NAME>` | `stdout` (trailing newlines cut), `stderr`, `exitCode`, `kv:<name>`, `kv:*` |
 | receive_mail | `from`, `subject` (filters) | `from`, `subject`, `body`, `date` |
 | ai_prompt | `system`, `prompt` (required) | `reply`, `kv:<name>`, `kv:*` |
 | call_process | user-named: callee data keys | user-named: callee data keys, each copied to a caller key |
+| for_each | `items` (required), plus user-named: callee data keys | `count`, `collect:<calleeKey>` (a JSON array), user-named: callee data keys |
 | http_request | `url` (required), `method`, `headers`, `body` | `status`, `body`, `json:<path>`, `header:<Name>` |
 | set_data | user-named: each one a data key to set, source `data`, `text` or `calc` | none: each input is written to the data key of its name |
 | transform | `value` (required) | `result` |
@@ -273,7 +311,8 @@ Each element has inputs and outputs, mapped per element in the editor's Inputs a
   A text without `${key}` in `url`, `method`, `seconds` and `until` is checked on save too.
 - Step log: `inputs` are the resolved input values (plus `shell` for scripts, `provider` and `model` for AI),
   `outputs` the values written, by data key (plus, as before, `result` for conditions and a script's
-  `stderr`, which are not written unless mapped).
+  `stderr`, which are not written unless mapped). A `switch` logs `condition:<flowId>` inputs and
+  `result:<flowId>` outputs for the conditions it evaluated, and `taken` (the flow id) and `takenName`.
 
 Storage, in the element's `bpmn:extensionElements` (other extension elements are ignored):
 
@@ -323,6 +362,7 @@ are checked on save.
 | `aiFallback` | `true` (default) or `false`; Claude only |
 | `logEnabled` | `true` (default) or `false`: write the process log (see below) |
 | `logLevel` | `debug`, `info` (default), `warn` or `error` |
+| `timerEnabled` | `true` or `false` (default): run the process on its timer start's schedule |
 
 AI providers:
 
@@ -362,12 +402,15 @@ unknown process. The editor shows them in its Log tab, with a level filter (that
 
 All `GET`, for any logged-in user:
 
-- `/api/processes`: `[{id, name, lastRun: {id, status, startedAt} | null}]`, sorted by name.
+- `/api/processes`: `[{id, name, lastRun: {id, status, startedAt} | null, nextRun}]`, sorted by name; `nextRun` is
+  the time of the next scheduled run, `null` without an enabled timer start. `GET /api/processes/{id}` also has
+  `savedBy`, the user who last saved the process.
 - `/api/runs`: the newest 50 runs of all processes (each with `processId`); `?process=<id>` gives the newest
   100 runs of one process.
 - `/api/runs/active`: runs in progress, oldest first:
   `[{id, processId, processName, startedBy, startedAt, currentNodeId, currentNodeName, stepCount}]`.
-  Runs execute inside the `POST /api/processes/{id}/run` request; the run record has `startedBy` (username).
+  Runs execute inside the `POST /api/processes/{id}/run` request; the run record has `startedBy` (username, or
+  `scheduler:<username>` for a scheduled run, which runs in the background).
 - `/api/stats`:
   `{host: {cpuPercent, memTotalBytes, memUsedBytes, load1, load5, load15, uptimeSec, diskTotalBytes, diskFreeBytes, numCPU},
   server: {pid, uptimeSec, rssBytes, heapBytes, goroutines, goVersion},

@@ -11,11 +11,11 @@ import {
 import { FormsModule } from '@angular/forms';
 import { Router, RouterLink } from '@angular/router';
 import Modeler from 'bpmn-js/lib/Modeler';
-import type { Element } from 'bpmn-js/lib/model/Types';
+import type { Connection, Element, Label } from 'bpmn-js/lib/model/Types';
 import { firstValueFrom } from 'rxjs';
-// The old runner:script and runner:from are deliberately not declared there: their local names clash with
-// bpmn:ScriptTask#script and bpmn:Assignment#from, which moddle rejects. Undeclared namespaced attributes
-// live in $attrs, where the conversion on load reads them.
+// The old runner:script, runner:from and runner:body are deliberately not declared there: their local names clash
+// with bpmn:ScriptTask#script, bpmn:Assignment#from and bpmn:Expression#body (a timer's timeCycle), which moddle
+// rejects. Undeclared namespaced attributes live in $attrs, where the conversion on load reads them.
 import runnerModdle from '../../assets/runner-moddle.json';
 import { Api, errorText, ProcessSummary, SecretInfo } from '../api';
 import { gridLinesModule } from './grid-lines';
@@ -24,7 +24,14 @@ import { ProcessData } from './process-data';
 import { ProcessLog } from './process-log';
 import { convertLegacy, createIo, Io, Moddle, ModdleElement, readIo } from './runner-io';
 import { RunnerConfig, runnerModule } from './runner-module';
-import { hasParams, NEW_DIAGRAM, RunnerTypeDef, runnerTypeOf } from './runner-types';
+import {
+  hasParams,
+  NEW_DIAGRAM,
+  RunnerTypeDef,
+  runnerTypeOf,
+  timerDefinition,
+} from './runner-types';
+import { Branch, branches, conditionProps, switchOf } from './switch-flow';
 
 const LABELS: Record<string, string> = {
   shell: 'Shell',
@@ -35,11 +42,20 @@ const LABELS: Record<string, string> = {
   authHeader: 'Auth header',
   authPrefix: 'Auth value prefix',
   op: 'Operation',
+  separator: 'Separator (empty = auto: JSON array, else lines or commas)',
+  itemKey: 'Callee key of the item',
+  indexKey: 'Callee key of the index (0 = first)',
+  maxItems: 'Max items (1-1000)',
+  timeCycle: 'Schedule',
 };
 
 const PLACEHOLDERS: Record<string, string> = {
   authHeader: 'Authorization',
   authPrefix: '"Bearer " for Authorization, else none',
+  separator: 'auto',
+  itemKey: 'item',
+  indexKey: 'index',
+  maxItems: '100',
 };
 
 /** Transform ops with the labels of the args they use (README "Elements"). */
@@ -61,8 +77,8 @@ interface SettingField {
   options?: string[];
   /** A select of the secrets from GET /api/secrets. */
   secret?: boolean;
-  /** A checkbox that is on by default: off writes "false", on removes the attribute. */
-  checkbox?: boolean;
+  /** A checkbox, on or off by default; the default removes the attribute, the other state writes "false" or "true". */
+  checkbox?: 'on' | 'off';
   number?: boolean;
   placeholder?: string;
   /** Shown only for this AI provider. */
@@ -116,9 +132,13 @@ const SETTINGS: { title: string; fields: SettingField[] }[] = [
   {
     title: 'Logging',
     fields: [
-      { name: 'logEnabled', label: 'Enable process log', checkbox: true },
+      { name: 'logEnabled', label: 'Enable process log', checkbox: 'on' },
       { name: 'logLevel', label: 'Level', options: ['info', 'debug', 'warn', 'error'] },
     ],
+  },
+  {
+    title: 'Timer (timer start event)',
+    fields: [{ name: 'timerEnabled', label: 'Enable schedule', checkbox: 'off' }],
   },
 ];
 
@@ -131,6 +151,12 @@ interface Selection extends Target {
   def: RunnerTypeDef;
   /** Its parameter mapping; read once per selection or change, so the panel gets a stable object. */
   io: Io;
+}
+
+/** A sequence flow leaving a switch: element is the flow. */
+interface FlowSelection extends Target {
+  gateway: Element;
+  branch: Branch;
 }
 
 @Component({
@@ -220,6 +246,19 @@ interface Selection extends Target {
                       }
                     </select>
                   }
+                  @case ('timeCycle') {
+                    <input
+                      placeholder="e.g. 10m or */15 * * * *"
+                      [value]="schedule(sel)"
+                      (change)="setSchedule(sel, $event)"
+                      [disabled]="!api.canEdit()"
+                    />
+                    <span class="hint">
+                      An interval (at least 30s: 10m, 1h, 2h30m) or cron in server time: minute hour
+                      day month weekday, e.g. */15 * * * * or 0 8 * * 1-5. Runs only when Process
+                      settings → Timer → Enable schedule is on.
+                    </span>
+                  }
                   @case ('timeoutSec') {
                     <input
                       type="number"
@@ -262,7 +301,22 @@ interface Selection extends Target {
               </label>
             }
           }
-          @if (hasParams(sel.def)) {
+          @if (sel.def.type === 'switch') {
+            <p class="hint">
+              Branches in evaluation order: the first true condition wins, else the default. Select
+              an arrow to edit its condition, order or default.
+            </p>
+            <ol class="branch-list">
+              @for (b of branchesOf(sel); track b.id) {
+                <li>
+                  {{ b.name || b.id }}:
+                  <code>{{ b.isDefault ? 'default' : b.condition || '(no condition)' }}</code>
+                </li>
+              } @empty {
+                <li class="empty">No outgoing flows yet.</li>
+              }
+            </ol>
+          } @else if (hasParams(sel.def)) {
             <app-io-panel
               [def]="sel.def"
               [io]="sel.io"
@@ -273,6 +327,36 @@ interface Selection extends Target {
           } @else if (!sel.def.fields.length) {
             <p class="empty">No settings.</p>
           }
+        } @else if (flowSel(); as fs) {
+          <h3>Switch branch</h3>
+          <label class="check">
+            <input
+              type="checkbox"
+              [checked]="fs.branch.isDefault"
+              (change)="setDefault(fs, $event)"
+              [disabled]="!api.canEdit()"
+            />
+            Default branch (taken when no condition is true; has no condition)
+          </label>
+          <label>
+            Condition (e.g. {{ '\${priority}' }} == high)
+            <input
+              [value]="fs.branch.condition"
+              (change)="setCondition(fs, $event)"
+              [disabled]="!api.canEdit() || fs.branch.isDefault"
+            />
+          </label>
+          <label>
+            Order (lower is checked first; equal: drawing order)
+            <input
+              type="number"
+              step="1"
+              placeholder="0"
+              [value]="fs.branch.order"
+              (change)="setOrder(fs, $event)"
+              [disabled]="!api.canEdit() || fs.branch.isDefault"
+            />
+          </label>
         } @else if (processSel(); as ps) {
           <h3>Process settings</h3>
           @for (section of settings; track section.title) {
@@ -283,8 +367,8 @@ interface Selection extends Target {
                   <label class="check">
                     <input
                       type="checkbox"
-                      [checked]="value(ps, f.name) !== 'false'"
-                      (change)="toggle(ps, f.name, $event)"
+                      [checked]="checked(ps, f)"
+                      (change)="toggle(ps, f, $event)"
                       [disabled]="!api.canEdit()"
                     />
                     {{ f.label }}
@@ -350,6 +434,8 @@ export class Editor implements AfterViewInit, OnDestroy {
   name = signal('');
   tab = signal<'props' | 'data' | 'log'>('props');
   selected = signal<Selection | null>(null);
+  /** A selected sequence flow that leaves a switch. */
+  flowSel = signal<FlowSelection | null>(null);
   /** The root process while nothing (or the canvas itself) is selected: the panel shows its settings. */
   processSel = signal<Target | null>(null);
   /** Choices for the secret selects (name and host only). */
@@ -377,7 +463,8 @@ export class Editor implements AfterViewInit, OnDestroy {
     );
     // Keeps the panel in sync after undo/redo or edits made elsewhere.
     this.modeler.on('element.changed', (e: { element: Element }) => {
-      if (e.element === this.selected()?.element || e.element === this.processSel()?.element) {
+      const shown = [this.selected(), this.flowSel(), this.processSel()].map((t) => t?.element);
+      if (shown.includes(e.element)) {
         this.select([e.element]);
       }
     });
@@ -439,6 +526,13 @@ export class Editor implements AfterViewInit, OnDestroy {
     const def = elements.length === 1 ? runnerTypeOf(elements[0].businessObject) : undefined;
     const io = () => readIo(elements[0].businessObject) ?? { in: [], out: [] };
     this.selected.set(def ? { element: elements[0], def, io: io() } : null);
+    // A flow is also selected through its label.
+    const flow =
+      elements.length === 1 ? ((elements[0] as Label).labelTarget ?? elements[0]) : undefined;
+    const gateway = flow && switchOf(flow.businessObject);
+    const branch = gateway && branches(gateway).find((b) => b.flow === flow.businessObject);
+    const source = (flow as Connection | undefined)?.source as Element;
+    this.flowSel.set(branch ? { element: flow as Element, gateway: source, branch } : null);
     const root = this.modeler!.get<{ getRootElement(): Element }>('canvas').getRootElement();
     const showSettings = elements.length === 0 || (elements.length === 1 && elements[0] === root);
     this.processSel.set(showSettings ? { element: root } : null);
@@ -474,25 +568,71 @@ export class Editor implements AfterViewInit, OnDestroy {
     // A prefix such as "token " keeps its trailing space.
     const value = field === 'authPrefix' ? raw : raw.trim();
     // An empty field removes the attribute instead of writing runner:x="".
-    this.modeler!.get<{ updateProperties(el: Element, props: object): void }>(
-      'modeling',
-    ).updateProperties(sel.element, { ['runner:' + field]: value || undefined });
+    this.modeling().updateProperties(sel.element, { ['runner:' + field]: value || undefined });
   }
 
-  protected toggle(sel: Target, field: string, event: Event) {
+  protected checked(sel: Target, f: SettingField): boolean {
+    const v = this.value(sel, f.name);
+    return f.checkbox === 'on' ? v !== 'false' : v === 'true';
+  }
+
+  protected toggle(sel: Target, f: SettingField, event: Event) {
     const on = (event.target as HTMLInputElement).checked;
-    this.modeler!.get<{ updateProperties(el: Element, props: object): void }>(
-      'modeling',
-    ).updateProperties(sel.element, { ['runner:' + field]: on ? undefined : 'false' });
+    const value = on === (f.checkbox === 'on') ? undefined : String(on);
+    this.modeling().updateProperties(sel.element, { ['runner:' + f.name]: value });
+  }
+
+  private modeling() {
+    return this.modeler!.get<{
+      updateProperties(el: Element, props: object): void;
+      updateModdleProperties(el: Element, target: ModdleElement, props: object): void;
+    }>('modeling');
+  }
+
+  protected branchesOf(sel: Target): Branch[] {
+    return branches(sel.element.businessObject as ModdleElement);
+  }
+
+  protected setCondition(fs: FlowSelection, event: Event) {
+    const condition = (event.target as HTMLInputElement).value.trim();
+    this.modeling().updateProperties(fs.element, conditionProps(fs.branch, condition));
+  }
+
+  protected setOrder(fs: FlowSelection, event: Event) {
+    const order = (event.target as HTMLInputElement).value.trim();
+    this.modeling().updateProperties(fs.element, { 'runner:order': order || undefined });
+  }
+
+  /** Makes the flow the gateway's default (which unsets the previous one) without a condition, or unsets it. */
+  protected setDefault(fs: FlowSelection, event: Event) {
+    const on = (event.target as HTMLInputElement).checked;
+    if (on) this.modeling().updateProperties(fs.element, conditionProps(fs.branch, ''));
+    this.modeling().updateProperties(fs.gateway, {
+      default: on ? fs.element.businessObject : undefined,
+    });
+  }
+
+  /** The timer start's schedule: the body of its timeCycle. */
+  protected schedule(sel: Target): string {
+    const timer = timerDefinition(sel.element.businessObject as ModdleElement);
+    return timer?.get('timeCycle')?.get('body') ?? '';
+  }
+
+  protected setSchedule(sel: Target, event: Event) {
+    const body = (event.target as HTMLInputElement).value.trim();
+    const timer = timerDefinition(sel.element.businessObject as ModdleElement);
+    if (!timer) return;
+    const expr = body
+      ? this.modeler!.get<Moddle>('moddle').create('bpmn:FormalExpression', { body })
+      : undefined;
+    if (expr) expr.$parent = timer;
+    this.modeling().updateModdleProperties(sel.element, timer, { timeCycle: expr });
   }
 
   /** Replaces the element's runner:io through modeling, so the edit can be undone. */
   protected writeIo(sel: Selection, io: Io) {
     const moddle = this.modeler!.get<Moddle>('moddle');
-    const modeling = this.modeler!.get<{
-      updateProperties(el: Element, props: object): void;
-      updateModdleProperties(el: Element, target: ModdleElement, props: object): void;
-    }>('modeling');
+    const modeling = this.modeling();
     const el = createIo(moddle, io);
     const ext = (sel.element.businessObject as ModdleElement).extensionElements;
     if (ext) {
@@ -510,10 +650,9 @@ export class Editor implements AfterViewInit, OnDestroy {
   /** Sets the called process and shows its name as the element's label. */
   protected chooseProcess(sel: Selection, event: Event) {
     const id = (event.target as HTMLSelectElement).value;
-    const name = this.processes().find((p) => p.id === id)?.name;
-    this.modeler!.get<{ updateProperties(el: Element, props: object): void }>(
-      'modeling',
-    ).updateProperties(sel.element, { 'runner:process': id, name });
+    const callee = this.processes().find((p) => p.id === id)?.name;
+    const name = callee && sel.def.type === 'for_each' ? 'for each: ' + callee : callee;
+    this.modeling().updateProperties(sel.element, { 'runner:process': id, name });
   }
 
   /** Saves the diagram; creates the process on the first save. Returns the process id, or null on failure. */

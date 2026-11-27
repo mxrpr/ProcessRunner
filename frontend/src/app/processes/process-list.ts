@@ -22,6 +22,7 @@ import { Api, errorText, ProcessSummary } from '../api';
           <tr>
             <th>Name</th>
             <th>Last run</th>
+            <th>Next run</th>
             <th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
@@ -41,6 +42,13 @@ import { Api, errorText, ProcessSummary } from '../api';
                   <span class="muted">never</span>
                 }
               </td>
+              <td>
+                @if (p.nextRun) {
+                  {{ p.nextRun | date: 'medium' }}
+                } @else {
+                  <span class="muted">-</span>
+                }
+              </td>
               <td class="actions">
                 <a class="btn btn-ghost btn-sm" [routerLink]="['/processes', p.id, 'runs']">Runs</a>
                 @if (api.canEdit()) {
@@ -50,7 +58,7 @@ import { Api, errorText, ProcessSummary } from '../api';
             </tr>
           } @empty {
             <tr>
-              <td colspan="3" class="empty">No processes yet.</td>
+              <td colspan="4" class="empty">No processes yet.</td>
             </tr>
           }
         </tbody>

@@ -125,6 +125,14 @@ func (a *Auth) Users() []User {
 	return list
 }
 
+// role returns the current role of user name; false when there is no such user.
+func (a *Auth) role(name string) (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	u, ok := a.users[name]
+	return u.Role, ok
+}
+
 // Login checks the password and returns a new session token.
 func (a *Auth) Login(name, password string) (string, User, bool) {
 	a.mu.Lock()

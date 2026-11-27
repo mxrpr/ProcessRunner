@@ -31,7 +31,7 @@ type is needed. The example below shows it for kind `http`, the way `http_reques
    `outputs` and the flags. They must be the same as `ioSpecs`. The palette, the context pad and the Inputs/Outputs cards
    are built from this list.
 6. `assets/runner-moddle.json`: declare any new `runner:*` setting attribute, unless its name clashes with a
-   built-in BPMN property (as `script` and `from` do). Leave clashing names undeclared; they still round-trip.
+   built-in BPMN property (as `script`, `from` and `body` do). Leave clashing names undeclared; they still round-trip.
 7. `app/editor/editor.ts`: give the new settings a label, and a special input such as a select or textarea if they need one.
 
 **Then:**
@@ -39,9 +39,25 @@ type is needed. The example below shows it for kind `http`, the way `http_reques
 8. Add a row to the tables in the [README](../README.md), and an example process to `scripts/seed.py`.
 9. Run `./run_tests.sh` and restart the server. Reload the browser, because an open old UI does not know the new element.
 
+Two kinds of element do not fit the recipe above:
+
+- **Branching elements** (`if`, `else`, `switch`) have no `runner:io`. Their settings are on the outgoing
+  `bpmn:SequenceFlow`s (`switch`: `runner:condition`, `runner:order`, and the gateway's standard `default`
+  attribute, which bpmn-js draws as a slash). `parseBPMN` collects them while it reads the flows and `checkNode`
+  puts `Node.Out` in the order the engine follows, so `execNode` only returns the id of the next node. In the
+  editor, a selected flow has no entry in `RUNNER_TYPES`; its panel is built from the gateway (`switch-flow.ts`).
+- **Elements that run another process** (`call_process`, `for_each`) run in `walk`, not in `execNode`, because the
+  nested steps go into the same run log. Reuse `callee`, `nested`, `calleeOutputs` and `copyBack` in `engine.go`,
+  and list the type in `Graph.Calls`, so the save check (the callee exists) and `reachesScript` (the admin rule)
+  follow it.
+
+A new `runner:*` attribute must not clash with a BPMN property of any element type that moddle may create, not only
+the element it is used on: `runner:body` (old `send_mail`) clashed with `bpmn:Expression#body`, used by a timer's
+`bpmn:timeCycle`, and had to be undeclared.
+
 Security rules for new elements:
 
 - Anything that runs commands on the machine must stay admin-only, the way `run_bash_ps` is checked in `main.go`
-  (`reachesScript`) and in the engine.
+  (`reachesScript`), in the scheduler (the role of `savedBy`) and in the engine.
 - Network credentials go in the secrets store.
 - Never put data values into shell command text; pass them as environment variables.

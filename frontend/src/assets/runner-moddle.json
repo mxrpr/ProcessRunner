@@ -13,7 +13,6 @@
         { "name": "condition", "isAttr": true, "type": "String" },
         { "name": "to", "isAttr": true, "type": "String" },
         { "name": "subject", "isAttr": true, "type": "String" },
-        { "name": "body", "isAttr": true, "type": "String" },
         { "name": "shell", "isAttr": true, "type": "String" },
         { "name": "outputVar", "isAttr": true, "type": "String" },
         { "name": "timeoutSec", "isAttr": true, "type": "String" },
@@ -46,7 +45,13 @@
         { "name": "authPrefix", "isAttr": true, "type": "String" },
         { "name": "op", "isAttr": true, "type": "String" },
         { "name": "arg", "isAttr": true, "type": "String" },
-        { "name": "arg2", "isAttr": true, "type": "String" }
+        { "name": "arg2", "isAttr": true, "type": "String" },
+        { "name": "order", "isAttr": true, "type": "String" },
+        { "name": "separator", "isAttr": true, "type": "String" },
+        { "name": "itemKey", "isAttr": true, "type": "String" },
+        { "name": "indexKey", "isAttr": true, "type": "String" },
+        { "name": "maxItems", "isAttr": true, "type": "String" },
+        { "name": "timerEnabled", "isAttr": true, "type": "String" }
       ]
     },
     {

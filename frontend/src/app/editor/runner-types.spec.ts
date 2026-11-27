@@ -19,11 +19,26 @@ describe('runnerTypeOf', () => {
     expect(service('set')?.type).toBe('set_data');
     expect(service('transform')?.type).toBe('transform');
     expect(service('wait')?.type).toBe('wait');
+    expect(service('foreach')?.type).toBe('for_each');
+  });
+
+  it('tells a timer start from a plain start by its timer definition', () => {
+    const start = (defs: { $type: string }[]) => ({
+      $type: 'bpmn:StartEvent',
+      get: (n: string) => (n === 'eventDefinitions' ? defs : undefined),
+    });
+    expect(runnerTypeOf(start([{ $type: 'bpmn:TimerEventDefinition' }]))?.type).toBe('timer_start');
+    expect(runnerTypeOf(start([]))?.type).toBe('start');
+    // Another event definition is not ours.
+    expect(runnerTypeOf(start([{ $type: 'bpmn:MessageEventDefinition' }]))?.type).toBe('start');
   });
 
   it('tells if and else gateways apart by runner:kind', () => {
     expect(runnerTypeOf(bo('bpmn:ExclusiveGateway', { 'runner:kind': 'if' }))?.type).toBe('if');
     expect(runnerTypeOf(bo('bpmn:ExclusiveGateway', { 'runner:kind': 'else' }))?.type).toBe('else');
+    expect(runnerTypeOf(bo('bpmn:ExclusiveGateway', { 'runner:kind': 'switch' }))?.type).toBe(
+      'switch',
+    );
   });
 
   it('returns undefined for elements that are not ours', () => {

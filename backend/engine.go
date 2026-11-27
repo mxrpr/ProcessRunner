@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -160,6 +161,8 @@ func (r *runner) walk(g *Graph, prefix string, depth int) error {
 		switch {
 		case cur.Type == "call_process":
 			next, err = cur.Out[0], r.call(cur, prefix+cur.ID+"/", depth+1, i)
+		case cur.Type == "for_each":
+			next, err = cur.Out[0], r.forEach(cur, prefix+cur.ID+"/", depth+1, i)
 		case cur.Type == "run_bash_ps" && !r.admin:
 			// Backstop for a called process that got a script after the run's permission check.
 			err = errors.New("only admins may run run_bash_ps steps")
@@ -212,62 +215,100 @@ func (r *runner) save(id string, kv map[string]string) error {
 	return nil
 }
 
-// call loads the current version of the process n calls and runs it inline on that process's own data.
+// call runs the current version of the process n calls inline, on that process's own data.
 // Its inputs are copied into the callee's data (input name = callee key) before, its mapped outputs
 // (output name = callee key) back into the caller's data after it finished OK; nothing of a list is
-// copied when one of its values is missing. The call step (index i) is logged before the nested steps, so it is filled in
-// through its index.
+// copied when one of its values is missing. The call step (index i) is logged before the nested steps, so it
+// is filled in through its index.
 func (r *runner) call(n *Node, prefix string, depth, i int) error {
 	id := n.Attrs["process"]
+	g, calleeVars, in, err := r.callee(n, depth, i)
+	if err != nil {
+		return err
+	}
+	if err := r.nested(g, id, calleeVars, in, prefix, depth, i); err != nil {
+		return err
+	}
+	results, err := calleeOutputs(n, calleeVars)
+	if err != nil {
+		return err
+	}
+	return r.copyBack(n, results, i)
+}
+
+// callee loads the current version of the process n calls (call_process or for_each) at depth and its data,
+// and resolves n's inputs from the caller's data, logged on step i.
+func (r *runner) callee(n *Node, depth, i int) (*Graph, map[string]string, map[string]string, error) {
+	id := n.Attrs["process"]
 	if depth > maxCallDepth {
-		return fmt.Errorf("process calls are nested deeper than %d", maxCallDepth)
+		return nil, nil, nil, fmt.Errorf("process calls are nested deeper than %d", maxCallDepth)
 	}
 	p, err := r.s.GetProcess(id)
 	if errors.Is(err, ErrNotFound) {
-		return fmt.Errorf("process %s does not exist", id)
+		return nil, nil, nil, fmt.Errorf("process %s does not exist", id)
 	}
 	if err != nil {
-		return fmt.Errorf("load process %s: %w", id, err)
+		return nil, nil, nil, fmt.Errorf("load process %s: %w", id, err)
 	}
 	g, err := parseBPMN(p.XML)
 	if err != nil {
-		return fmt.Errorf("process %s: %w", id, err)
+		return nil, nil, nil, fmt.Errorf("process %s: %w", id, err)
 	}
 	calleeVars, err := r.load(id)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	in, err := resolveInputs(n, r.vars, "calling process")
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	maps.Copy(r.run.Steps[i].Inputs, in)
 	r.scrub(&r.run.Steps[i], in, nil)
+	return g, calleeVars, in, nil
+}
+
+// nested writes in into the data of process id, then walks its graph g on that data (calleeVars) with
+// prefix in front of the node ids, and switches back to the caller. Enter and leave go to the caller's
+// process log, on step i.
+func (r *runner) nested(g *Graph, id string, calleeVars, in map[string]string, prefix string, depth, i int) error {
 	if err := r.save(id, in); err != nil {
 		return err
 	}
 	log := r.stepLog(&r.run.Steps[i])
-	log.Info("call_process entered", "process", id)
+	log.Info(r.run.Steps[i].Type+" entered", "process", id)
 	callerPID, callerVars, callerLog := r.pid, r.vars, r.log
 	r.pid, r.vars, r.log = id, calleeVars, processLogger(r.s, id, r.run.ID, g.Settings)
-	err = r.walk(g, prefix, depth)
+	err := r.walk(g, prefix, depth)
 	r.pid, r.vars, r.log = callerPID, callerVars, callerLog
+	status := "ok"
 	if err != nil {
-		log.Info("call_process left", "process", id, "status", "failed")
-		return err
+		status = "failed"
 	}
-	log.Info("call_process left", "process", id, "status", "ok")
-	out := map[string]string{}
+	log.Info(r.run.Steps[i].Type+" left", "process", id, "status", status)
+	return err
+}
+
+// calleeOutputs returns the callee's data value of each mapped user-named output of n (by output name); a
+// missing value fails the step, so nothing is copied.
+func calleeOutputs(n *Node, calleeVars map[string]string) (map[string]string, error) {
+	res := map[string]string{}
 	for _, o := range n.Outputs {
-		if o.Key == "" {
+		// Fixed outputs (count) and prefixed ones (collect:) are not callee keys; a data key has no ":".
+		if o.Key == "" || slices.Contains(ioSpecs[n.Type].out, o.Name) || strings.Contains(o.Name, ":") {
 			continue
 		}
 		v, ok := calleeVars[o.Name]
 		if !ok {
-			return fmt.Errorf("output %s: the called process has no data value %s", o.Key, o.Name)
+			return nil, fmt.Errorf("output %s: the called process has no data value %s", o.Key, o.Name)
 		}
-		out[o.Key] = v
+		res[o.Name] = v
 	}
+	return res, nil
+}
+
+// copyBack writes n's mapped outputs of results into the caller's data and logs them on step i.
+func (r *runner) copyBack(n *Node, results map[string]string, i int) error {
+	out := mapOutputs(n, results, nil)
 	maps.Copy(r.run.Steps[i].Outputs, out)
 	r.scrub(&r.run.Steps[i], out, nil)
 	return r.save(r.pid, out)
@@ -346,6 +387,9 @@ func (r *runner) execNode(g *Graph, n *Node, step *Step) (string, map[string]str
 			return n.Out[0], nil, nil
 		}
 		return n.Out[1], nil, nil
+	case "switch":
+		next, err := switchStep(n, step, r.vars)
+		return next, nil, err
 	case "send_mail":
 		cfg, err := r.smtpConfig(g.Settings)
 		if err != nil {

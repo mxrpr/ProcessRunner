@@ -212,7 +212,7 @@ func callMap(id, process, inputs, outputs string) string {
 
 func saveProcess(t *testing.T, s *Store, xml string) string {
 	t.Helper()
-	p, err := s.CreateProcess("p", xml)
+	p, err := s.CreateProcess("p", xml, "tester")
 	if err != nil {
 		t.Fatal(err)
 	}

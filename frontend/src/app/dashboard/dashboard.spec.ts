@@ -10,8 +10,9 @@ const PROCESSES = [
     id: 'p1',
     name: 'Invoices',
     lastRun: { id: 'r1', status: 'ok', startedAt: '2026-01-01T00:00:00Z' },
+    nextRun: null,
   },
-  { id: 'p2', name: 'Reports', lastRun: null },
+  { id: 'p2', name: 'Reports', lastRun: null, nextRun: '2026-01-02T12:00:00Z' },
 ];
 const RUNS = [
   {
@@ -95,6 +96,12 @@ describe('Dashboard', () => {
     expect(text).toContain('Reports');
     expect(text).toContain('Nothing is running right now.');
     expect(text).toContain('bob');
+    // The next run of the timer process; the other one has none.
+    const next = [...fixture.nativeElement.querySelectorAll('tr')].map((r: HTMLElement) =>
+      r.querySelectorAll('td')[2]?.textContent?.trim(),
+    );
+    expect(next).toContain('-');
+    expect(next.some((t) => t?.startsWith('Jan 2, 2026'))).toBe(true);
 
     vi.advanceTimersByTime(5000);
     flushTick(); // stats stays pending

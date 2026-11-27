@@ -193,6 +193,22 @@ describe('convertLegacy', () => {
     expect(xml).toContain('runner:process="p2"');
     expect(xml).toContain('runner:to="old"');
   });
+
+  it('converts an old send_mail body, which is undeclared (it clashes with bpmn:Expression#body)', async () => {
+    const moddle = newModdle();
+    // moddle warns about the unknown attribute and keeps it in $attrs, where the conversion reads it.
+    const { rootElement } = await moddle.fromXML(
+      wrap(`<bpmn:sendTask id="m" runner:to="a@b.c" runner:body="Hi \${n}" />`),
+    );
+    const els = elements(rootElement);
+    convertLegacy(moddle, Object.values(els));
+    const { xml } = await moddle.toXML(rootElement);
+    expect(xml).not.toContain('runner:body=');
+    expect(readIo(elements((await moddle.fromXML(xml)).rootElement)['m'])?.in).toEqual([
+      { name: 'to', source: 'text', value: 'a@b.c' },
+      { name: 'body', source: 'text', value: 'Hi ${n}' },
+    ]);
+  });
 });
 
 describe('io edits', () => {

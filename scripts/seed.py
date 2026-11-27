@@ -2,7 +2,7 @@
 Usage: python3 scripts/seed.py http://127.0.0.1:8080 <admin user> <password>
 Processes are matched by name, so re-running updates them (and resets their data)."""
 import json, sys, http.cookiejar, urllib.request
-from xml.sax.saxutils import quoteattr
+from xml.sax.saxutils import escape, quoteattr
 
 BASE, USER, PW = sys.argv[1], sys.argv[2], sys.argv[3]
 jar = http.cookiejar.CookieJar()
@@ -19,10 +19,11 @@ def api(method, path, body=None):
     except urllib.error.HTTPError as e:
         raise SystemExit(f"{method} {path}: {e.code} {e.read().decode()}")
 
-TAG = {"start": "startEvent", "stop": "endEvent", "if": "exclusiveGateway", "else": "exclusiveGateway",
-       "bash": "scriptTask", "mail": "sendTask", "recv": "receiveTask", "ai": "serviceTask", "call": "callActivity",
-       "http": "serviceTask", "set": "serviceTask", "transform": "serviceTask", "wait": "serviceTask"}
-SIZE = {"start": (36, 36), "stop": (36, 36), "if": (50, 50), "else": (50, 50)}
+TAG = {"start": "startEvent", "timer": "startEvent", "stop": "endEvent", "if": "exclusiveGateway",
+       "else": "exclusiveGateway", "switch": "exclusiveGateway", "bash": "scriptTask", "mail": "sendTask",
+       "recv": "receiveTask", "ai": "serviceTask", "call": "callActivity", "http": "serviceTask", "set": "serviceTask",
+       "transform": "serviceTask", "wait": "serviceTask", "foreach": "serviceTask"}
+SIZE = {"start": (36, 36), "timer": (36, 36), "stop": (36, 36), "if": (50, 50), "else": (50, 50), "switch": (50, 50)}
 
 def io(ins=(), outs=()):
     """A runner:io block: ins are (name, source, value), outs are (name, key)."""
@@ -32,37 +33,54 @@ def io(ins=(), outs=()):
             + "</runner:io></bpmn:extensionElements>")
 
 def xml(nodes, flows, settings=None):
-    """nodes: (id, type, name, attrs, col, row[, (ins, outs)]), the last one a runner:io (see io());
-    flows: (src, dst)."""
+    """nodes: (id, type, name, attrs, col, row[, (ins, outs)]), the last one a runner:io (see io()); a timer's
+    attrs has "cycle", its schedule. flows: (src, dst[, opts]), opts a dict of name, condition, order and
+    default (True: the default flow of a switch)."""
+    flows = [(f[0], f[1], f[2] if len(f) > 2 else {}) for f in flows]
+    default = {s: f"f{i}" for i, (s, d, o) in enumerate(flows) if o.get("default")}
     pos, out = {}, []
     for nid, t, name, attrs, col, row, *mapping in nodes:
         w, h = SIZE.get(t, (110, 80))
-        cx, cy = 120 + col * 170, 140 + row * 140
+        cx, cy = 240 + col * 150, 140 + row * 140  # column 0 starts right of the editor's palette
         pos[nid] = (cx - w / 2, cy - h / 2, w, h)
         a = dict(attrs)
-        if t in ("if", "else"): a["kind"] = t
-        if t in ("ai", "http", "set", "transform", "wait"): a["kind"] = t
+        cycle = a.pop("cycle", None)
+        if t in ("if", "else", "switch"): a["kind"] = t
+        if t in ("ai", "http", "set", "transform", "wait", "foreach"): a["kind"] = t
         if t == "bash": a.setdefault("shell", "bash")
         at = "".join(f" runner:{k}={quoteattr(v)}" for k, v in a.items())
+        if nid in default: at += f' default="{default[nid]}"'
         body = io(*mapping[0]) if mapping else ""
+        if t == "timer":
+            body = (f'<bpmn:timerEventDefinition id="{nid}_td"><bpmn:timeCycle xsi:type="bpmn:tFormalExpression">'
+                    f'{escape(cycle)}</bpmn:timeCycle></bpmn:timerEventDefinition>')
         out.append(f'<bpmn:{TAG[t]} id="{nid}" name={quoteattr(name)}{at}>{body}</bpmn:{TAG[t]}>')
-    for i, (s, d) in enumerate(flows):
-        out.append(f'<bpmn:sequenceFlow id="f{i}" sourceRef="{s}" targetRef="{d}"/>')
+    for i, (s, d, o) in enumerate(flows):
+        at = "".join(f" runner:{k}={quoteattr(o[k])}" for k in ("condition", "order") if k in o)
+        if "name" in o: at += f" name={quoteattr(o['name'])}"
+        out.append(f'<bpmn:sequenceFlow id="f{i}" sourceRef="{s}" targetRef="{d}"{at}/>')
     di = []
     for nid, (x, y, w, h) in pos.items():
-        di.append(f'<bpmndi:BPMNShape id="{nid}_di" bpmnElement="{nid}"><dc:Bounds x="{x}" y="{y}" width="{w}" height="{h}"/></bpmndi:BPMNShape>')
-    for i, (s, d) in enumerate(flows):
+        # A gateway's label goes to its upper left, clear of the branches leaving its top, right and bottom corners.
+        label = (f'<bpmndi:BPMNLabel><dc:Bounds x="{x - 60}" y="{y - 2}" width="56" height="14"/></bpmndi:BPMNLabel>'
+                 if w == 50 else "")
+        di.append(f'<bpmndi:BPMNShape id="{nid}_di" bpmnElement="{nid}"><dc:Bounds x="{x}" y="{y}" width="{w}" height="{h}"/>'
+                  f'{label}</bpmndi:BPMNShape>')
+    for i, (s, d, _) in enumerate(flows):
         sx, sy, sw, sh = pos[s]; dx, dy, dw, dh = pos[d]
-        if dx > sx:  # forward: right edge -> left edge, with an elbow if rows differ
-            p = [(sx + sw, sy + sh / 2)]
-            if abs((sy + sh / 2) - (dy + dh / 2)) > 1:
-                p += [(sx + sw / 2 + sw / 2 + 20, sy + sh / 2), (sx + sw + 20, dy + dh / 2)]
-            p.append((dx, dy + dh / 2))
-        elif dx == sx:  # same column: straight down or up
-            p = [(sx + sw / 2, sy + sh), (dx + dw / 2, dy)] if dy > sy else [(sx + sw / 2, sy), (dx + dw / 2, dy + dh)]
+        scx, scy, dcx, dcy = sx + sw / 2, sy + sh / 2, dx + dw / 2, dy + dh / 2  # centers: shapes differ in size
+        if dcx > scx and sw == 50 and abs(scy - dcy) > 1:  # gateway branch to another row: top or bottom corner
+            p = [(scx, sy if dy < sy else sy + sh), (scx, dcy), (dx, dcy)]
+        elif dcx > scx:  # forward: right edge -> left edge, with an elbow if rows differ
+            p = [(sx + sw, scy)]
+            if abs(scy - dcy) > 1:
+                p += [(sx + sw + 20, scy), (sx + sw + 20, dcy)]
+            p.append((dx, dcy))
+        elif dcx == scx:  # same column: straight down or up
+            p = [(scx, sy + sh), (dcx, dy)] if dy > sy else [(scx, sy), (dcx, dy + dh)]
         else:  # backward loop: go below both
             low = max(sy + sh, dy + dh) + 40
-            p = [(sx + sw / 2, sy + sh), (sx + sw / 2, low), (dx + dw / 2, low), (dx + dw / 2, dy + dh)]
+            p = [(scx, sy + sh), (scx, low), (dcx, low), (dcx, dy + dh)]
         wp = "".join(f'<di:waypoint x="{x}" y="{y}"/>' for x, y in p)
         di.append(f'<bpmndi:BPMNEdge id="f{i}_di" bpmnElement="f{i}">{wp}</bpmndi:BPMNEdge>')
     st = "".join(f" runner:{k}={quoteattr(v)}" for k, v in (settings or {}).items())
@@ -70,6 +88,7 @@ def xml(nodes, flows, settings=None):
             '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" '
             'xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" '
             'xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:runner="http://bpmn-runner/schema/1.0" '
+            'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
             'id="Definitions_1" targetNamespace="http://bpmn.io/schema/bpmn">'
             f'<bpmn:process id="Process_1" isExecutable="false"{st}>' + "".join(out) + '</bpmn:process>'
             '<bpmndi:BPMNDiagram id="BPMNDiagram_1"><bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="Process_1">'
@@ -223,3 +242,58 @@ create("14 Wait: 5 second pause",
         ("b", "set", "finished", {}, 3, 0, ([("finished", "text", "yes")], [])),
         ("e", "stop", "Done", {}, 4, 0)],
        [("s", "a"), ("a", "w"), ("w", "b"), ("b", "e")], data={})
+
+def set_(nid, name, col, row, *rows):
+    """A set_data node; rows are (key, source, value)."""
+    return (nid, "set", name, {}, col, row, (list(rows), []))
+
+create("15 Switch: ticket router",
+       [("s", "start", "Start", {}, 0, 1),
+        ("route", "switch", "priority?", {}, 1, 1),
+        set_("hi", "queue = urgent", 2, 0, ("queue", "text", "urgent")),
+        set_("med", "queue = normal", 2, 1, ("queue", "text", "normal")),
+        set_("low", "queue = backlog", 2, 2, ("queue", "text", "backlog")),
+        ("e", "stop", "Done", {}, 3, 1)],
+       [("s", "route"),
+        ("route", "hi", {"name": "high", "condition": "${priority} == high", "order": "1"}),
+        ("route", "med", {"name": "medium", "condition": "${priority} == medium", "order": "2"}),
+        ("route", "low", {"name": "default", "default": True}),
+        ("hi", "e"), ("med", "e"), ("low", "e")],
+       data={"priority": "medium"})
+
+create("16 For each: double a list",
+       [("s", "start", "Start", {}, 0, 0),
+        ("each", "foreach", "for each: 05a Double", {"process": dbl, "itemKey": "x"}, 1, 0,
+         ([("items", "data", "items")], [("collect:y", "doubled_list"), ("count", "n")])),
+        ("e", "stop", "Done", {}, 2, 0)],
+       [("s", "each"), ("each", "e")], data={"items": "1,2,3,4"})
+
+create("17 Timer: heartbeat every minute (off by default)",
+       [("s", "timer", "Every minute", {"cycle": "1m"}, 0, 0),
+        set_("beat", "beats + 1, last = alive", 1, 0, ("beats", "calc", "${beats} + 1"), ("last", "text", "alive")),
+        ("e", "stop", "Done", {}, 2, 0)],
+       [("s", "beat"), ("beat", "e")], data={"beats": "0"})
+
+create("18 Scheduled disk check (off by default)",
+       [("s", "timer", "Every 15 min", {"cycle": "*/15 * * * *"}, 0, 0),
+        ("df", "bash", "Measure / usage", {}, 0, 1,
+         ([("script", "text", "echo usage=$(df --output=pcent / | tail -1 | tr -dc 0-9)")], [("kv:usage", "usage")])),
+        ("lvl", "switch", "usage level?", {}, 1, 1),
+        set_("crit", "level = critical", 2, 0, ("level", "text", "critical")),
+        set_("warn", "level = warning", 2, 1, ("level", "text", "warning")),
+        set_("ok", "level = ok", 2, 2, ("level", "text", "ok")),
+        ("hook", "if", "webhook set?", {}, 3, 0, ([("condition", "text", '${webhook_url} != ""')], [])),
+        ("nohook", "else", "else", {}, 3, 1),
+        ("post", "http", "POST webhook", {}, 4, 0,
+         ([("url", "text", "${webhook_url}"), ("method", "text", "POST"),
+           ("headers", "text", "Content-Type: application/json"),
+           ("body", "text", '{"text":"disk / is ${usage}% full (${level})"}')],
+          [("status", "webhook_status")])),
+        ("e", "stop", "Done", {}, 4, 2)],
+       [("s", "df"), ("df", "lvl"),
+        ("lvl", "crit", {"name": "> 90", "condition": "${usage} > 90", "order": "1"}),
+        ("lvl", "warn", {"name": "> 75", "condition": "${usage} > 75", "order": "2"}),
+        ("lvl", "ok", {"name": "default", "default": True}),
+        ("crit", "hook"), ("warn", "hook"), ("hook", "post"), ("hook", "nohook"), ("post", "e"), ("nohook", "e"),
+        ("ok", "e")],
+       data={"webhook_url": ""})

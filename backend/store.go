@@ -33,6 +33,9 @@ type Process struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	XML  string `json:"xml"`
+	// SavedBy is the user who last saved the process (set by the API, not by the client); scheduled runs
+	// run as this user.
+	SavedBy string `json:"savedBy"`
 }
 
 // Store keeps everything as JSON files under one directory, plus the in-memory list of active runs.
@@ -43,6 +46,8 @@ type Store struct {
 	secMu  sync.Mutex // secrets.json read-modify-write
 	logMu  sync.Mutex // logs/*.log append and rotation, shared by all runs; taken after dataMu
 	active activeRuns
+	// procGen counts process creates, updates and deletes, so the scheduler knows when to read them again.
+	procGen atomic.Int64
 
 	logFailing atomic.Bool // a process log write failed and was reported; see logWriter
 
@@ -196,10 +201,11 @@ func (s *Store) ListProcesses() ([]Process, error) {
 	return list, nil
 }
 
-func (s *Store) CreateProcess(name, xml string) (Process, error) {
+func (s *Store) CreateProcess(name, xml, savedBy string) (Process, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := Process{ID: randHex(8), Name: name, XML: xml}
+	defer s.procGen.Add(1)
+	p := Process{ID: randHex(8), Name: name, XML: xml, SavedBy: savedBy}
 	path, _ := s.file("processes", p.ID)
 	return p, writeFileAtomic(path, p)
 }
@@ -214,6 +220,7 @@ func (s *Store) UpdateProcess(p Process) error {
 	if _, err := os.Stat(path); err != nil {
 		return ErrNotFound
 	}
+	defer s.procGen.Add(1)
 	return writeFileAtomic(path, p)
 }
 
@@ -228,6 +235,7 @@ func (s *Store) DeleteProcess(id string) error {
 	if err != nil {
 		return err
 	}
+	defer s.procGen.Add(1)
 	err = os.Remove(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return ErrNotFound

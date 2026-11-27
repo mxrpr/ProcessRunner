@@ -133,4 +133,20 @@ describe('IoPanel', () => {
     f.detectChanges();
     expect(el.textContent).toContain('Output "a.0" exists already.');
   });
+
+  it('adds callee-key and collect: outputs for for_each', () => {
+    const { emitted, button, field } = create('for_each', { in: [], out: [] });
+    const kind = field('New output kind') as unknown as HTMLSelectElement;
+    expect([...kind.options].map((o) => o.textContent?.trim())).toEqual(['callee key', 'collect:']);
+    field('New output name').value = 'y';
+    button('Add output').click();
+    kind.value = 'collect:';
+    kind.dispatchEvent(new Event('change'));
+    field('New output name').value = 'y';
+    button('Add output').click();
+    expect(emitted).toEqual([
+      { in: [], out: [{ name: 'y', key: 'y' }] },
+      { in: [], out: [{ name: 'collect:y', key: 'y' }] },
+    ]);
+  });
 });

@@ -117,6 +117,11 @@ func jsonPath(v any, path string) (string, error) {
 			return "", fmt.Errorf("json path %s: %q is not inside an object or array", path, seg)
 		}
 	}
+	return jsonString(v)
+}
+
+// jsonString returns a decoded JSON value as text: a string as it is, anything else as compact JSON.
+func jsonString(v any) (string, error) {
 	if s, ok := v.(string); ok {
 		return s, nil
 	}

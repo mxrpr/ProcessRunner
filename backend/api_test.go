@@ -14,9 +14,10 @@ import (
 )
 
 type apiEnv struct {
-	t   *testing.T
-	srv *httptest.Server
-	s   *Store
+	t     *testing.T
+	srv   *httptest.Server
+	s     *Store
+	sched *scheduler // not started: tests call tick
 }
 
 func newAPI(t *testing.T) *apiEnv {
@@ -37,9 +38,10 @@ func newAPI(t *testing.T) *apiEnv {
 	if err := os.WriteFile(filepath.Join(static, "index.html"), []byte("<app-root>"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(routes(s, a, static))
+	sched := newScheduler(s, a)
+	srv := httptest.NewServer(routes(s, a, sched, static))
 	t.Cleanup(srv.Close)
-	return &apiEnv{t, srv, s}
+	return &apiEnv{t, srv, s, sched}
 }
 
 // do sends a request with the session cookie (if any) and returns status and body.

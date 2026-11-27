@@ -167,7 +167,7 @@ func TestAIOpenAIErrorIsScrubbed(t *testing.T) {
 
 func TestParseAIPrompt(t *testing.T) {
 	for want, task := range map[string]string{
-		`runner:kind ai, http, set, transform or wait`: `<bpmn:serviceTask id="a" r:prompt="p" r:outputVar="o"/>`,
+		`runner:kind ai, http, set, transform, wait or foreach`: `<bpmn:serviceTask id="a" r:prompt="p" r:outputVar="o"/>`,
 		"prompt is empty": `<bpmn:serviceTask id="a" r:kind="ai" r:prompt=" " r:outputVar="o"/>`,
 		"outputVar":       `<bpmn:serviceTask id="a" r:kind="ai" r:prompt="p"/>`,
 		"timeoutSec":      `<bpmn:serviceTask id="a" r:kind="ai" r:prompt="p" r:outputVar="o" r:timeoutSec="0"/>`,
