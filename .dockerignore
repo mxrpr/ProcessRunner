@@ -1,0 +1,7 @@
+.git
+**/node_modules
+frontend/dist
+frontend/.angular
+backend/data
+backend/bpmn-runner
+**/__pycache__

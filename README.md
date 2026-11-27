@@ -1,45 +1,275 @@
-# bpmn-runner
+# ProcessRunner
 
-Draw a process in the browser (BPMN editor, 9 element types) and run it step by step on the server.
-Go backend (`backend/`, stdlib `net/http`) and Angular frontend (`frontend/`).
+Draw a process in the browser with BPMN shapes, and the server runs it step by step.
 
-## Run
+- [General overview](#general-overview)
+- [Installation from source](#installation-from-source)
+- [Installation from Docker](#installation-from-docker)
+- [How to configure](#how-to-configure): server, sending email (SMTP), receiving email (IMAP), AI, logging
+- [Examples](#examples)
+- [How to add new elements to the UI](#how-to-add-new-elements-to-the-ui)
+- [Reference](#reference)
 
-Development (two terminals):
+## General overview
+
+ProcessRunner lets people build small automations by drawing them instead of writing a program.
+A **process** is a BPMN diagram that starts at a *start* element, follows the arrows from element to element,
+and ends at a *stop* element. Each **element** does one operation, such as checking a condition, running a
+script, sending a mail or asking an AI. Each process has its own **data**, a key/value store. Elements read
+their **inputs** from it and write their **outputs** to it, and the user configures that mapping for every
+element in the editor.
+
+| Element | What it does |
+|---|---|
+| start / stop | where a process begins and ends |
+| if / else | branch on a condition such as `${usage} > 80`; chain `else` elements for else-if |
+| run_bash_ps | run a bash or PowerShell script; map stdout, stderr, the exit code and `key=value` lines to data (admin only) |
+| send_mail | send an email through SMTP |
+| receive_mail | wait for a matching unread email in an IMAP inbox |
+| ai_prompt | send a prompt to Claude or to any OpenAI-compatible model (OpenAI, Ollama, LM Studio, vLLM...) |
+| call_process | run another process, passing data in and copying results back |
+
+What else is included:
+
+- **Dashboard:** host CPU, memory, load and disk; the server's own memory; run counts; running processes;
+  recent runs.
+- **Run log:** for every run, each step with its inputs, outputs, error and duration.
+- **Logs:** the server log, plus one log file per process with an on/off switch and a level setting.
+- **Users and roles:** `viewer` (read only), `editor` (edit and run, but no script steps), `admin` (everything,
+  including script steps, users and secrets).
+- **Secrets:** passwords and API keys are stored only on the server. Each one is tied to the host it may be
+  sent to, and the values never appear in logs or data.
+
+Architecture:
+
+- `backend/`: Go server (stdlib `net/http`). It provides the REST API, the process engine, auth, and file storage in `DATA_DIR`.
+- `frontend/`: Angular UI with the [bpmn-js](https://bpmn.io) modeler. The server serves the built UI too.
+
+Everything is stored as JSON/XML files; there is no database. A run executes inside the HTTP request that
+started it.
+
+## Installation from source
+
+Requirements: Linux (the dashboard stats read `/proc`, and the script runner uses Unix process groups),
+Go 1.25.5 or newer, Node.js 24 with npm, and `bash`. `pwsh` is optional and only needed for PowerShell steps.
 
 ```sh
-cd backend && go run .                 # API on http://127.0.0.1:8080
-cd frontend && npm install && npx ng serve   # UI on http://localhost:4200, proxies /api to :8080 (proxy.conf.json)
+git clone https://github.com/mxrpr/ProcessRunner.git
+cd ProcessRunner
+(cd frontend && npm ci)      # once, and after package.json changes
+./start.sh                   # builds the UI (if not built) and the server, starts it in the background
 ```
 
-Production (one server):
+`./start.sh` listens on `0.0.0.0:8080`, which is reachable from your network. Use `ADDR=127.0.0.1:8080 ./start.sh` for this machine
+only. It writes the log to `backend/data/server.log` and the PID to `backend/data/server.pid`. `./stop.sh` stops the server.
+After changing frontend code, run `(cd frontend && npx ng build)` or delete `frontend/dist`, then restart.
+
+**First login:** on the first start the server creates the user `admin` with a random password. The password is printed
+once: `./start.sh` shows it, and it is also in `backend/data/server.log`. Log in at `http://<host>:8080`, then create
+your own users on the Users page.
+
+Development mode, in two terminals, with live reload of the UI:
 
 ```sh
-cd frontend && npx ng build            # writes frontend/dist/frontend/browser
-cd ../backend && go run .              # serves the UI and the API on http://127.0.0.1:8080
+cd backend && go run .                     # API on http://127.0.0.1:8080
+cd frontend && npx ng serve                # UI on http://localhost:4200, /api proxied to :8080
 ```
 
-Or in the background: `./start.sh` (builds the frontend if `dist/` is missing, rebuilds the backend, logs to
-`backend/data/server.log`, PID in `backend/data/server.pid`) and `./stop.sh`. Listens on `0.0.0.0:8080` (reachable from the LAN) unless `ADDR` is set; other env vars below are passed through.
-After changing frontend code, run `npx ng build` (or delete `frontend/dist`) before `./start.sh`.
+Tests: `./run_tests.sh` runs the backend (`go vet`, `go test -race`) and frontend (unit tests and build) checks;
+`./run_tests.sh backend` and `./run_tests.sh frontend` run one side only.
 
-On the first start the backend creates the user `admin` and prints its random password once to stdout.
-Log in with it and create more users on the users page.
+## Installation from Docker
 
-Tests: `./run_tests.sh` (or `./run_tests.sh backend` / `./run_tests.sh frontend`). Backend tests need `bash`.
+The `Dockerfile` builds the UI and the server into one small Alpine image, which includes `bash` and `coreutils` for script steps.
+The server runs as an unprivileged user and keeps all its data in the volume `/data`.
 
-## Configuration (environment variables)
+```sh
+git clone https://github.com/mxrpr/ProcessRunner.git
+cd ProcessRunner
+docker build -t process-runner .
+docker run -d --name process-runner -p 8080:8080 -v process-runner-data:/data process-runner
+docker logs process-runner 2>&1 | grep 'Created user'     # the first admin password
+```
+
+Then open `http://<host>:8080`. Pass configuration with `-e`, for example
+`-e LOG_LEVEL=debug -e SMTP_HOST=mail.example.com` (see [Server](#server)). To update, rebuild the image,
+then `docker rm -f process-runner` and run it again with the same volume.
+
+Things to know when running in Docker:
+
+- **Scripts** run inside the container. They see the container's files and tools, not the host's. `pwsh` is not
+  installed; extend the image if you need it.
+- **Local AI:** to reach a model running on the host, such as Ollama, use
+  `--add-host=host.docker.internal:host-gateway` and the base URL `http://host.docker.internal:11434/v1`.
+- **Dashboard stats:** memory and load show the host's values; the disk is the `/data` volume.
+
+## How to configure
+
+Most configuration is per process, in the editor's **Process settings**. To see them, click the empty canvas so
+nothing is selected. Each section (SMTP, IMAP, AI, Logging) is a card that opens on click.
+Passwords and API keys are never typed into a process. An admin stores them on the **Secrets** page, and
+the process settings only pick a secret by name.
+
+### Server
+
+Environment variables, read at startup:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ADDR` | `127.0.0.1:8080` | listen address |
-| `DATA_DIR` | `./data` | `processes/`, `runs/`, `pdata/` (data of each process), `logs/` (log of each process), `users.json`, `secrets.json` |
-| `LOG_LEVEL` | `info` | level of the server log: `debug`, `info`, `warn` or `error`; any other value stops the server at startup |
-| `STATIC_DIR` | `../frontend/dist/frontend/browser` | built frontend; unknown paths get `index.html` |
-| `SMTP_HOST`, `SMTP_PORT` (25), `SMTP_FROM` | | mail server for `send_mail` in processes without `smtpHost` setting; STARTTLS is used when offered |
-| `SMTP_USER`, `SMTP_PASS` | | optional SMTP login (needs TLS unless the host is localhost) |
+| `ADDR` | `127.0.0.1:8080` (`./start.sh` and Docker: `0.0.0.0:8080`) | listen address |
+| `DATA_DIR` | `./data` (Docker: `/data`) | where processes, runs, data, logs, users and secrets are stored |
+| `STATIC_DIR` | `../frontend/dist/frontend/browser` | the built UI |
+| `LOG_LEVEL` | `info` | server log level: `debug`, `info`, `warn`, `error` |
+| `SMTP_HOST`, `SMTP_PORT` (25), `SMTP_FROM`, `SMTP_USER`, `SMTP_PASS` | | fallback mail server for processes without their own SMTP settings |
 
-## Roles
+The server speaks plain HTTP. Passwords and session cookies are not encrypted on the network, so put a TLS
+reverse proxy (nginx, Caddy, Traefik) in front of it when it is reachable from other machines.
+
+### Secrets
+
+Admin only. Open **Secrets** in the sidebar and add an entry with these fields:
+
+- **Name:** what process settings refer to, for example `gmail-app-password` or `anthropic`.
+- **Host:** where the secret may be sent:
+  - SMTP and IMAP: `host:port`, for example `smtp.gmail.com:587` or `imap.gmail.com:993`.
+  - AI: the exact base URL, for example `https://api.anthropic.com`.
+
+  The engine refuses to send the secret anywhere else. Editors can change process settings, so this binding
+  keeps them from sending an admin's password to their own server.
+- **Value:** the password or API key. It is never shown again, and only its name and host are listed.
+
+### Email: sending (SMTP)
+
+Used by `send_mail` steps. In **Process settings → SMTP**:
+
+| Field | Example | Notes |
+|---|---|---|
+| Host | `smtp.gmail.com` | empty means the server-wide `SMTP_*` environment variables are used |
+| Port | `587` | default 587 (starttls), 465 (tls), 25 (none) |
+| TLS | `starttls` | `starttls` (required, default), `tls` (implicit TLS, port 465), `none` |
+| User | `me@gmail.com` | |
+| Password | secret `gmail-app-password` | a secret bound to `smtp.gmail.com:587` |
+| From address | `me@gmail.com` | |
+
+Then set the `send_mail` element's inputs `to`, `subject` and `body`. Each one is either a data key or a text, and text may
+contain `${key}`. Its `status` output (`sent`) can be saved to a data key.
+Gmail and Outlook need an *app password* when 2-step verification is on.
+
+### Email: receiving (IMAP)
+
+Used by `receive_mail` steps. In **Process settings → IMAP**: host (e.g. `imap.gmail.com`), port (default 993 for
+`tls`, 143 for `starttls`/`none`), TLS (`tls` default, `starttls`, `none` only for localhost), user, and the
+password secret bound to `imap.gmail.com:993`.
+
+On the `receive_mail` element you set:
+
+- inputs `from` and `subject`: optional "contains" filters;
+- settings `timeoutSec` (default 300, max 3600) and `pollSec` (default 10);
+- outputs `from`, `subject`, `body` and `date`: map them to data keys.
+
+The step checks the INBOX for **unread** mail that matches, takes the oldest, marks it read, and fails if nothing
+arrives before the timeout.
+
+### AI
+
+Used by `ai_prompt` steps. In **Process settings → AI**:
+
+| Provider | Model | Base URL | API key |
+|---|---|---|---|
+| `claude` (default) | default `claude-opus-5-5` | default `https://api.anthropic.com` | required: a secret bound to `https://api.anthropic.com` |
+| `openai` (OpenAI-compatible) | required, e.g. `gpt-5`, `llama3.2`, `qwen2.5-coder:7b` | required, e.g. `https://api.openai.com/v1`, `http://localhost:11434/v1` (Ollama), `http://localhost:1234/v1` (LM Studio) | optional; local models need none |
+
+- **Claude** is called through the official Anthropic Go SDK. Server-side refusal fallback is on by default: if
+  the model declines, the API retries on a fallback model. Set **Fallback** to `false` to turn it off. A refusal
+  fails the step with its reason.
+- **openai** sends `POST {baseURL}/chat/completions`.
+
+On the `ai_prompt` element, set the inputs `system` (optional) and `prompt`. `${key}` works in both. Then map the outputs:
+`reply` is the answer text, `kv:<name>` picks a `name=value` line from the reply, and `kv:*` saves every such line.
+Asking the model to answer with lines like `sentiment=positive` lets a following `if` branch on the answer.
+
+### Logging
+
+- **Server log:** `LOG_LEVEL` (see [Server](#server)). With `./start.sh` it goes to `backend/data/server.log`; in Docker, see
+  `docker logs`.
+- **Process log:** **Process settings → Logging** has **Enable process log** (on by default) and **Level** (`info`
+  by default; `debug` adds every step's inputs and outputs). View it in the editor's **Log** tab. The files are
+  `DATA_DIR/logs/<processId>.log`, rotated at 5 MiB.
+
+## Examples
+
+`scripts/seed.py` creates a set of example processes on a running server. Each one shows one feature.
+Processes are matched by name, so running it again updates them and resets their data to the start values.
+
+```sh
+python3 scripts/seed.py http://127.0.0.1:8080 admin '<password>'
+```
+
+| Example | Shows | Expected result |
+|---|---|---|
+| 01 Hello world | a script reading process data | `greeting=Hello, World!` |
+| 02 Disk check | `if` against a threshold stored in data | `status=ok` (or `critical` when the disk is fuller than `threshold`) |
+| 03 Grade (else-if chain) | if → else-if → else | `score=72` gives `grade=B` |
+| 04 Loop counter | a flow going back to an earlier step | counts to `limit`: `i=5` |
+| 05a Double (callee) | a process meant to be called | `y = 2 × x` |
+| 05b Call demo (caller) | `call_process` twice, with input/output mapping | `n=21` → `doubled=42` → `quadrupled=84` |
+| 06 AI joke (local Ollama) | `ai_prompt` with an OpenAI-compatible local model | a joke in `joke` (needs Ollama with `qwen2.5-coder:7b`) |
+| 07 Mail notify | `send_mail` with `${}` in subject and body | configure SMTP and the `to` input first |
+| 08 Wait for mail | `receive_mail` waiting for subject "approve", 60 s | configure IMAP first |
+| 09 Always fails | what an error looks like in the run log and process log | fails: unknown variable `${missing}` |
+
+Examples 01–05 and 09 contain script steps, so only an admin can run them. To experiment, change the data on the
+editor's **Data** tab, for example `score=95` in 03 or `threshold=50` in 02, then run again.
+
+## How to add new elements to the UI
+
+If the behaviour you need can be built from existing elements, you don't need code: draw it as a process and use it from
+other processes with **call_process**. Its inputs and outputs work like parameters and return values.
+
+A genuinely new element (a new protocol, an API, an operation) needs code on both sides. The simplest way is a
+`bpmn:ServiceTask` with its own `runner:kind`, the same way `ai_prompt` (`kind="ai"`) is built, so no free BPMN element
+type is needed. The example below adds an element of kind `http`.
+
+**Backend** (`backend/`):
+
+1. `bpmn.go`: `parseBPMN` turns `serviceTask` into a type by its `runner:kind`. Map the new kind to a type name, for example
+   `kind="http"` → `http_request`. In `checkNode`, add a `case` for save checks: required settings, number limits
+   with `checkInt`, and `wantOut(n, 1)` for exactly one outgoing flow.
+2. `io.go`: add the element's parameters to `ioSpecs`: input names (`in`), output names (`out`), and the
+   flags `extraIn`/`extraOut` (user-named parameters) and `kv` (`key=value` outputs). Validation, conversion and
+   the input/output mapping then work automatically.
+3. `engine.go`: in the step switch of `execNode`, add a `case` that calls your step function. It receives the
+   resolved inputs (`in`) and returns `results`, a map from output name to value, and an error. `mapOutputs` writes the
+   mapped ones to data, and the run log, process log, secret scrubbing and step limit apply automatically.
+4. `<element>.go` and `<element>_test.go`: the behaviour and its tests (see `ai.go`/`ai_test.go` and
+   `receive.go`). Respect `ctx` for cancellation and timeouts, cap the sizes of what you read, and take
+   credentials only from secrets through `r.secret(name, host)` so that the host binding applies.
+
+**Frontend** (`frontend/src/`):
+
+5. `app/editor/runner-types.ts`: add one entry to `RUNNER_TYPES` with `type`, `bpmnType` (`bpmn:ServiceTask`),
+   `kind`, `icon` (a `bpmn-icon-*` class from bpmn-font), `title`, `fields` (non-data settings), `inputs`,
+   `outputs` and the flags. They must be the same as `ioSpecs`. The palette, the context pad and the Inputs/Outputs cards
+   are built from this list.
+6. `assets/runner-moddle.json`: declare any new `runner:*` setting attribute, unless its name clashes with a
+   built-in BPMN property (as `script` and `from` do). Leave clashing names undeclared; they still round-trip.
+7. `app/editor/editor.ts`: give the new settings a label, and a special input such as a select or textarea if they need one.
+
+**Then:**
+
+8. Add a row to the tables in this README, and an example process to `scripts/seed.py`.
+9. Run `./run_tests.sh` and restart the server. Reload the browser, because an open old UI does not know the new element.
+
+Security rules for new elements:
+
+- Anything that runs commands on the machine must stay admin-only, the way `run_bash_ps` is checked in `main.go`
+  (`reachesScript`) and in the engine.
+- Network credentials go in the secrets store.
+- Never put data values into shell command text; pass them as environment variables.
+
+## Reference
+
+### Roles
 
 - `viewer`: read only.
 - `editor`: edit processes and their data, run processes without a `run_bash_ps` step (also none in a called process).
@@ -47,7 +277,7 @@ Tests: `./run_tests.sh` (or `./run_tests.sh backend` / `./run_tests.sh frontend`
 
 `send_mail`, `receive_mail` and `ai_prompt` have no role restriction beyond `editor`.
 
-## Data
+### Data
 
 Each process has its own data: a flat map of string keys (1-64 characters of `A-Z a-z 0-9 _ . -`) to string
 values, stored in `DATA_DIR/pdata/<processId>.json`. A run reads and writes the data of the process it runs;
@@ -56,7 +286,7 @@ deleting a process deletes its data. Edit it on the process page (`GET`/`PUT /ap
 Older versions had one global `data.json`. On startup it is copied into every process that has no data
 file yet and then renamed to `data.json.migrated`.
 
-## Elements
+### Elements
 
 Settings that are not data are attributes in the namespace `http://bpmn-runner/schema/1.0` (prefix `runner`).
 What an element reads from and writes to the process data is its parameter mapping (see "Parameters").
@@ -94,7 +324,7 @@ What an element reads from and writes to the process data is its parameter mappi
 - `ai_prompt`'s `reply` is the first 64 KiB of the model's answer.
 - A run stops at the first error (status `failed`) or after 1000 steps, nested steps included.
 
-## Parameters
+### Parameters
 
 Each element has inputs and outputs, mapped per element in the editor's Inputs and Outputs cards.
 
@@ -150,7 +380,7 @@ the new form), so it runs as before:
 - call_process `inputs="a=b, c"` → input `a` from data key `b` and `c` from `c`; `outputs="res=y"` → output
   `y`→`res`.
 
-## Process settings
+### Process settings
 
 Runner attributes on the `bpmn:process` element. In the editor they show when nothing is selected.
 A called process uses its own settings. Enum values, ports, `aiBaseURL` and that the named secrets exist
@@ -179,7 +409,7 @@ AI providers:
 - `openai` sends `POST {aiBaseURL}/chat/completions` (OpenAI, Ollama, LM Studio, vLLM...) and reads
   `choices[0].message.content`. `Authorization: Bearer` is sent only when `aiSecret` is set.
 
-## Logs
+### Logs
 
 The server log goes to stderr (`./start.sh` appends it to `backend/data/server.log`) as `log/slog` text lines
 (`time=... level=INFO msg=... key=value`), from level `LOG_LEVEL` up: startup, every API request (method, path,
@@ -204,7 +434,7 @@ finish). Secret values are replaced by `[secret]`, as in the run log. Above 5 Mi
 (default 500, at most 5000) of the current file, oldest first; `[]` when there is no log yet, 404 for an
 unknown process. The editor shows them in its Log tab, with a level filter (that level and above).
 
-## Dashboard API
+### Dashboard API
 
 All `GET`, for any logged-in user:
 
@@ -222,7 +452,7 @@ All `GET`, for any logged-in user:
   CPU is sampled every 5 s (0 until the second sample). "Today" starts at local midnight. A run's duration is
   the sum of its top-level steps. Run counts are cached for 10 s and refreshed after every new run.
 
-## Secrets
+### Secrets (API)
 
 Admins manage secrets on the Secrets page (`PUT`/`DELETE /api/secrets/{name}`, body `{value,host}`);
 editors can list names and hosts (`GET /api/secrets`), never values. Each secret is bound to one host:
