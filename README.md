@@ -20,6 +20,8 @@ script, sending a mail or asking an AI. Each process has its own **data**, a key
 their **inputs** from it and write their **outputs** to it, and the user configures that mapping for every
 element in the editor.
 
+![The editor with example 18: a timer start every 15 minutes, a disk usage script, a switch on the usage level, an if on the webhook setting and an HTTP POST](docs/images/editor.png)
+
 | Element | What it does |
 |---|---|
 | start / stop | where a process begins and ends |
