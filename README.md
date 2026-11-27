@@ -38,6 +38,7 @@ element in the editor.
 | set_data | set data values from text, other data values or calculations such as `${price} * ${qty}` |
 | transform | change a value: pick from JSON, regex, split, replace, upper/lower case, trim, length |
 | wait | pause for a number of seconds or until a time of day (at most 1 hour) |
+| comment | a free text note anywhere on the diagram; it needs no connection and the engine ignores it |
 
 In the editor each element type has its own icon, and its shape and palette icon are coloured by category: start
 (start, timer start), stop, decisions (if, else, switch), data & logic (set_data, transform, wait), integration
@@ -218,6 +219,7 @@ What an element reads from and writes to the process data is its parameter mappi
 | set_data | `bpmn:ServiceTask runner:kind="set"` | |
 | transform | `bpmn:ServiceTask runner:kind="transform"` | `runner:op` (required: `json`, `regex`, `split`, `replace`, `upper`, `lower`, `trim`, `length`), `runner:arg`, `runner:arg2` |
 | wait | `bpmn:ServiceTask runner:kind="wait"` | |
+| comment | `bpmn:TextAnnotation` | the text in `bpmn:text`; double-click it in the editor to edit. Not run, so no role needed |
 
 - Conditions: `<operand> <op> <operand>`, op one of `== != < > <= >= contains` (with spaces around it).
   `${key}` in an operand is a data value; an unknown key fails the run.

@@ -426,6 +426,9 @@ interface FlowSelection extends Target {
               }
             </details>
           }
+        } @else if (commentSel()) {
+          <h3>Comment</h3>
+          <p class="empty">Double-click the comment to edit its text. The engine ignores comments.</p>
         } @else {
           <p class="empty">Select an element to edit its settings.</p>
         }
@@ -454,6 +457,8 @@ export class Editor implements AfterViewInit, OnDestroy {
   flowSel = signal<FlowSelection | null>(null);
   /** The root process while nothing (or the canvas itself) is selected: the panel shows its settings. */
   processSel = signal<Target | null>(null);
+  /** A selected comment (bpmn:TextAnnotation): it has no settings, the panel only says how to edit it. */
+  commentSel = signal(false);
   /** Choices for the secret selects (name and host only). */
   secrets = signal<SecretInfo[]>([]);
   /** Targets for call_process. */
@@ -552,6 +557,7 @@ export class Editor implements AfterViewInit, OnDestroy {
     const root = this.modeler!.get<{ getRootElement(): Element }>('canvas').getRootElement();
     const showSettings = elements.length === 0 || (elements.length === 1 && elements[0] === root);
     this.processSel.set(showSettings ? { element: root } : null);
+    this.commentSel.set(elements.length === 1 && elements[0].type === 'bpmn:TextAnnotation');
   }
 
   /** A settings card starts open when any of its fields is set. */

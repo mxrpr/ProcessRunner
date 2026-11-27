@@ -88,6 +88,15 @@ class RunnerPaletteProvider {
         action: { dragstart: start, click: start },
       };
     }
+    // A comment is a plain bpmn:TextAnnotation: the engine ignores it, bpmn-js draws and edits it.
+    const comment = (e: Event) =>
+      this.create.start(e, this.elementFactory.createShape({ type: 'bpmn:TextAnnotation' }));
+    entries['create.comment'] = {
+      group: 'artifact',
+      className: 'bpmn-icon-text-annotation',
+      title: 'Comment',
+      action: { dragstart: comment, click: comment },
+    };
     return entries;
   }
 }

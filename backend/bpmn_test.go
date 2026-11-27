@@ -99,6 +99,20 @@ func TestParseBPMNIgnoresForeignNamespace(t *testing.T) {
 	}
 }
 
+func TestParseBPMNIgnoresComments(t *testing.T) {
+	// A comment (text annotation) is not a node, connected or not.
+	g, err := parseBPMN(doc(start, stop, flow("start", "stop"),
+		`<bpmn:textAnnotation id="c1"><bpmn:text>loose note</bpmn:text></bpmn:textAnnotation>`,
+		`<bpmn:textAnnotation id="c2"><bpmn:text>on start</bpmn:text></bpmn:textAnnotation>`,
+		`<bpmn:association id="a" sourceRef="start" targetRef="c2"/>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Nodes) != 2 {
+		t.Errorf("nodes = %v", g.Nodes)
+	}
+}
+
 func TestParseMapping(t *testing.T) {
 	got, err := parseMapping(" a , b=c,d.e=f-g ")
 	want := [][2]string{{"a", "a"}, {"b", "c"}, {"d.e", "f-g"}}
