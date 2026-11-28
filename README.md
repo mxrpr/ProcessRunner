@@ -60,6 +60,8 @@ What else is included:
   may be sent to, and the values never appear in logs or data.
 - **Settings:** mail, AI and log defaults for all processes on one admin page; a process can override them.
 
+  ![The Settings page: global SMTP, IMAP, AI, process log and server log settings](docs/images/settings.png)
+
 Architecture:
 
 - `backend/`: Go server (stdlib `net/http`). It provides the REST API, the process engine, auth, and storage in `DATA_DIR`.
@@ -89,6 +91,13 @@ After changing frontend code, run `(cd frontend && npx ng build)` or delete `fro
 once: `./start.sh` shows it, and it is also in `backend/data/server.log`. Log in at `http://<host>:8080`, then create
 your own users on the Users page.
 
+**Upgrading from a version that stored JSON files:** back up `backend/data` first (`cp -r backend/data
+backend/data.bak`), then restart with `./stop.sh && ./start.sh`. The first start imports everything into
+`backend/data/runner.db` and renames the old files to `*.migrated`; every process becomes version 1. It also creates
+`backend/data/secret.key`: back it up separately, as the secret values cannot be read without it. `SMTP_*` and
+`LOG_LEVEL` are imported into the Settings page once and then ignored, so remove them when the log says so.
+`secrets.json.migrated` and older backups still hold the secrets in plain text; delete them once all works.
+
 Development mode, in two terminals, with live reload of the UI:
 
 ```sh
@@ -113,8 +122,9 @@ docker logs process-runner 2>&1 | grep 'Created user'     # the first admin pass
 ```
 
 Then open `http://<host>:8080`. The mail server, the AI provider and the log levels are set on the **Settings**
-page, not with `-e`. To keep the key of the secret values outside the volume, pass it with
-`-e SECRET_KEY="$(openssl rand -base64 32)"` (the same value on every start), see
+page, not with `-e`. To keep the key of the secret values outside the volume, create it once with
+`openssl rand -base64 32`, store it safely, and pass that same value on every start with `-e SECRET_KEY=<key>`
+(a different key refuses to start), see
 [Secrets](docs/configuration.md#secrets) and [Server](docs/configuration.md#server). To update, rebuild the image,
 then `docker rm -f process-runner` and run it again with the same volume.
 
