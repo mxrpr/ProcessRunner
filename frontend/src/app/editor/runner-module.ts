@@ -13,8 +13,8 @@ function allowedTypes(config: RunnerConfig | undefined): RunnerTypeDef[] {
   return RUNNER_TYPES.filter((t) => t.type !== 'run_bash_ps' || config?.allowScript);
 }
 
-/** Creates the shape for one of our types; kinded types get runner:kind and a visible label, a timer start its
- * bpmn:TimerEventDefinition (the schedule is set in the panel), scripts default to bash, elements with parameters
+/** Creates the shape for one of our types; kinded types get runner:kind and a visible label, a timer or webhook
+ * start its event definition (the schedule is set in the panel), scripts default to bash, elements with parameters
  * an empty runner:io. */
 export function createShape(elementFactory: any, bpmnFactory: any, def: RunnerTypeDef) {
   const businessObject = bpmnFactory.create(def.bpmnType);
@@ -22,10 +22,10 @@ export function createShape(elementFactory: any, bpmnFactory: any, def: RunnerTy
     businessObject.set('runner:kind', def.kind);
     businessObject.name = def.kind;
   }
-  if (def.timer) {
-    const timer = bpmnFactory.create('bpmn:TimerEventDefinition');
-    timer.$parent = businessObject;
-    businessObject.eventDefinitions = [timer];
+  if (def.eventDefinition) {
+    const event = bpmnFactory.create(def.eventDefinition);
+    event.$parent = businessObject;
+    businessObject.eventDefinitions = [event];
   }
   if (def.type === 'run_bash_ps') businessObject.set('runner:shell', 'bash');
   // An empty runner:io marks the new form: nothing is saved until the user maps it.

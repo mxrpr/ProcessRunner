@@ -21,8 +21,8 @@ const (
 type Node struct {
 	ID   string
 	Name string
-	Type string // start, stop, if, else, switch, send_mail, run_bash_ps, call_process, for_each, receive_mail,
-	// ai_prompt, http_request, set_data, transform, wait
+	Type string // start, webhook_start, stop, if, else, switch, send_mail, run_bash_ps, call_process, for_each,
+	// receive_mail, ai_prompt, http_request, set_data, transform, wait
 	Attrs map[string]string
 	Out   []string
 	// Branches are the outgoing flows of a switch in evaluation order, the default last; Out has their targets
@@ -68,12 +68,12 @@ func (n *Node) input(name string) ioIn {
 type Graph struct {
 	Nodes    map[string]*Node
 	Start    string
-	Settings map[string]string // runner attributes of bpmn:process (SMTP, IMAP, AI, log, timer)
+	Settings map[string]string // runner attributes of bpmn:process (SMTP, IMAP, AI, log, timer, webhook)
 	Timer    schedule          // the timer start event's schedule; nil without one
 }
 
 // secretSettings are the process settings that name a secret.
-var secretSettings = []string{"smtpSecret", "imapSecret", "aiSecret"}
+var secretSettings = []string{"smtpSecret", "imapSecret", "aiSecret", "webhookSecret"}
 
 // Secrets returns the names of the secrets g's settings and http_request steps refer to.
 func (g *Graph) Secrets() []string {
@@ -122,6 +122,8 @@ type xmlElem struct {
 	Timers    []struct {
 		Cycle string `xml:"http://www.omg.org/spec/BPMN/20100524/MODEL timeCycle"`
 	} `xml:"http://www.omg.org/spec/BPMN/20100524/MODEL timerEventDefinition"`
+	// A start event with a message definition is a webhook start.
+	Messages []struct{} `xml:"http://www.omg.org/spec/BPMN/20100524/MODEL messageEventDefinition"`
 	// Only runner:io is read from bpmn:extensionElements; anything else in it is ignored.
 	Ext []struct {
 		IO []xmlIO `xml:"http://bpmn-runner/schema/1.0 io"`
@@ -217,6 +219,12 @@ func parseBPMN(src string) (*Graph, error) {
 				}
 				g.Timer = sc
 			}
+			if len(e.Messages) > 0 {
+				if g.Timer != nil {
+					return nil, fmt.Errorf("start event %q cannot be both a timer start and a webhook start", label(n))
+				}
+				n.Type = "webhook_start"
+			}
 		}
 		var ios []xmlIO
 		for _, x := range e.Ext {
@@ -272,13 +280,14 @@ func runnerAttrs(attrs []xml.Attr) map[string]string {
 }
 
 var settingValues = map[string][]string{
-	"smtpTLS":      {"starttls", "tls", "none", "auto"},
-	"imapTLS":      {"tls", "starttls", "none"},
-	"aiProvider":   {"claude", "openai"},
-	"aiFallback":   {"true", "false"},
-	"logEnabled":   {"true", "false"},
-	"logLevel":     {"debug", "info", "warn", "error"},
-	"timerEnabled": {"true", "false"},
+	"smtpTLS":        {"starttls", "tls", "none", "auto"},
+	"imapTLS":        {"tls", "starttls", "none"},
+	"aiProvider":     {"claude", "openai"},
+	"aiFallback":     {"true", "false"},
+	"logEnabled":     {"true", "false"},
+	"logLevel":       {"debug", "info", "warn", "error"},
+	"timerEnabled":   {"true", "false"},
+	"webhookEnabled": {"true", "false"},
 	// A global setting only (see globalSettings), checked here with the rest.
 	"serverLogLevel": {"debug", "info", "warn", "error"},
 }
@@ -345,7 +354,7 @@ func checkNode(g *Graph, n *Node) error {
 	switch n.Type {
 	case "stop":
 		return wantOut(n, 0)
-	case "start", "send_mail":
+	case "start", "webhook_start", "send_mail":
 		return wantOut(n, 1)
 	case "run_bash_ps":
 		if s := n.Attrs["shell"]; s != "" && s != "bash" && s != "pwsh" {

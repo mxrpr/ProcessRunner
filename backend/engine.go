@@ -94,31 +94,47 @@ func (a *activeRuns) list() []ActiveRun {
 const maxCallDepth = 10
 
 // runner is the state one run shares with every process it reaches through call_process:
-// context, step budget (len(run.Steps)), the caller's admin flag, the secret values used so far,
+// context, step budget (len(run.Steps)), the secret values used so far,
 // and the data of each process the run has touched. pid, vars and log are the process being walked.
 type runner struct {
-	ctx   context.Context
-	s     *Store
-	run   *Run
-	pid   string
-	vars  map[string]string
-	log   *slog.Logger                 // the process log of pid (its own settings), every line tagged with the run id
-	data  map[string]map[string]string // process id -> its data; one map per process, also when it calls itself
+	ctx  context.Context
+	s    *Store
+	run  *Run
+	pid  string
+	vars map[string]string
+	log  *slog.Logger                 // the process log of pid (its own settings), every line tagged with the run id
+	data map[string]map[string]string // process id -> its data; one map per process, also when it calls itself
+	// admin: the process being walked may run scripts. It starts as the right of the user the run runs as
+	// and is lowered, never raised, on the way into called processes (callee).
 	admin bool
-	used  []string // secret values sent somewhere in this run; scrub removes them from the log and data
+	// adminAt reports whether the user who saved a process version at a time is an admin now (Auth.adminAt).
+	adminAt func(user, at string) bool
+	used    []string // secret values sent somewhere in this run; scrub removes them from the log and data
+	// start are the results of the webhook start that started the run; the first webhook_start step (the
+	// run's own start, never one of a called process) takes them.
+	start map[string]string
 }
 
 // execute walks the graph from the start node, one node at a time, until a stop node,
 // an error, or maxSteps (nested call_process steps included). Each process reads and writes its own
-// data; writes go to the store right after each step. admin is the role of startedBy, who started the
-// run; without it run_bash_ps steps fail, also inside called processes. The run is listed in
-// s.active while it executes. Start and finish go to the system log and to the process log.
-func execute(ctx context.Context, s *Store, g *Graph, p Process, startedBy string, admin bool) *Run {
-	run := &Run{ID: NewRunID(), ProcessID: p.ID, Status: "ok", StartedAt: time.Now().UTC(), StartedBy: startedBy,
+// data; writes go to the store right after each step. admin is the role of the user the run runs as
+// (canRun); without it run_bash_ps steps fail and the run does not enter a called process that reaches one,
+// which costs a non-admin run one read of each process below the callee per call step. A called process
+// keeps the admin right only if adminAt says that the user who last saved it is an admin now. The run is
+// listed in s.active while it executes. Start and finish go to the system log and to the process log.
+func execute(ctx context.Context, s *Store, g *Graph, p Process, startedBy string, admin bool, adminAt func(user, at string) bool) *Run {
+	return executeStart(ctx, s, g, p, NewRunID(), startedBy, admin, adminAt, nil)
+}
+
+// executeStart is execute for a run whose id the caller needs before it ends, with the results of the
+// webhook start (nil for any other run): its mapped outputs are written like those of any step.
+func executeStart(ctx context.Context, s *Store, g *Graph, p Process, id, startedBy string, admin bool,
+	adminAt func(user, at string) bool, start map[string]string) *Run {
+	run := &Run{ID: id, ProcessID: p.ID, Status: "ok", StartedAt: time.Now().UTC(), StartedBy: startedBy,
 		Version: p.CurrentVersion, Steps: []Step{}}
 	s.active.add(ActiveRun{ID: run.ID, ProcessID: p.ID, ProcessName: p.Name, StartedBy: startedBy, StartedAt: run.StartedAt})
 	defer s.active.remove(run.ID)
-	r := &runner{ctx: ctx, s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin}
+	r := &runner{ctx: ctx, s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin, adminAt: adminAt, start: start}
 	ps, err := r.settings(g)
 	r.log = processLogger(s, p.ID, run.ID, ps) // without settings (err): the default log, and the run fails
 	slog.Info("run started", "run", run.ID, "process", p.ID, "startedBy", startedBy)
@@ -169,7 +185,7 @@ func (r *runner) walk(g *Graph, prefix string, depth int) error {
 		case cur.Type == "for_each":
 			next, err = cur.Out[0], r.forEach(cur, prefix+cur.ID+"/", depth+1, i)
 		case cur.Type == "run_bash_ps" && !r.admin:
-			// Backstop for a called process that got a script after the run's permission check.
+			// Backstop for a process that got a script after canRun or callee checked it.
 			err = errors.New("only admins may run run_bash_ps steps")
 		default:
 			var writes map[string]string
@@ -227,11 +243,11 @@ func (r *runner) save(id string, kv map[string]string) error {
 // is filled in through its index.
 func (r *runner) call(n *Node, prefix string, depth, i int) error {
 	id := n.Attrs["process"]
-	g, calleeVars, in, err := r.callee(n, depth, i)
+	g, calleeVars, in, admin, err := r.callee(n, depth, i)
 	if err != nil {
 		return err
 	}
-	if err := r.nested(g, id, calleeVars, in, prefix, depth, i); err != nil {
+	if err := r.nested(g, id, admin, calleeVars, in, prefix, depth, i); err != nil {
 		return err
 	}
 	results, err := calleeOutputs(n, calleeVars)
@@ -242,40 +258,54 @@ func (r *runner) call(n *Node, prefix string, depth, i int) error {
 }
 
 // callee loads the current version of the process n calls (call_process or for_each) at depth and its data,
-// and resolves n's inputs from the caller's data, logged on step i.
-func (r *runner) callee(n *Node, depth, i int) (*Graph, map[string]string, map[string]string, error) {
+// and resolves n's inputs from the caller's data, logged on step i. admin is the right the callee is walked
+// with: the caller's, and only if the callee's last saver is an admin now. So the admin right never passes
+// through a process a non-admin saved last, who could have pointed its calls at an admin's script process.
+// Without the right, a callee that reaches a run_bash_ps step is not entered at all: its inputs must not
+// get into data that a script reads later.
+func (r *runner) callee(n *Node, depth, i int) (g *Graph, calleeVars, in map[string]string, admin bool, err error) {
 	id := n.Attrs["process"]
 	if depth > maxCallDepth {
-		return nil, nil, nil, fmt.Errorf("process calls are nested deeper than %d", maxCallDepth)
+		return nil, nil, nil, false, fmt.Errorf("process calls are nested deeper than %d", maxCallDepth)
 	}
 	p, err := r.s.GetProcess(id)
 	if errors.Is(err, ErrNotFound) {
-		return nil, nil, nil, fmt.Errorf("process %s does not exist", id)
+		return nil, nil, nil, false, fmt.Errorf("process %s does not exist", id)
 	}
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("load process %s: %w", id, err)
+		return nil, nil, nil, false, fmt.Errorf("load process %s: %w", id, err)
 	}
-	g, err := parseBPMN(p.XML)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("process %s: %w", id, err)
+	if g, err = parseBPMN(p.XML); err != nil {
+		return nil, nil, nil, false, fmt.Errorf("process %s: %w", id, err)
 	}
-	calleeVars, err := r.load(id)
-	if err != nil {
-		return nil, nil, nil, err
+	if admin = r.admin && r.adminAt(p.SavedBy, p.SavedAt); !admin {
+		script, err := reachesScript(r.s, g)
+		if err != nil {
+			return nil, nil, nil, false, fmt.Errorf("check process %s for scripts: %w", id, err)
+		}
+		if script {
+			why := "the run has no admin rights"
+			if r.admin {
+				why = fmt.Sprintf("it was last saved by %q, who is not an admin", p.SavedBy)
+			}
+			return nil, nil, nil, false, fmt.Errorf("only admins may run run_bash_ps steps: process %s reaches one and %s", id, why)
+		}
 	}
-	in, err := resolveInputs(n, r.vars, "calling process")
-	if err != nil {
-		return nil, nil, nil, err
+	if calleeVars, err = r.load(id); err != nil {
+		return nil, nil, nil, false, err
+	}
+	if in, err = resolveInputs(n, r.vars, "calling process"); err != nil {
+		return nil, nil, nil, false, err
 	}
 	maps.Copy(r.run.Steps[i].Inputs, in)
 	r.scrub(&r.run.Steps[i], in, nil)
-	return g, calleeVars, in, nil
+	return g, calleeVars, in, admin, nil
 }
 
 // nested writes in into the data of process id, then walks its graph g on that data (calleeVars) with
-// prefix in front of the node ids, and switches back to the caller. Enter and leave go to the caller's
-// process log, on step i.
-func (r *runner) nested(g *Graph, id string, calleeVars, in map[string]string, prefix string, depth, i int) error {
+// prefix in front of the node ids and with the right admin (see callee), and switches back to the caller.
+// Enter and leave go to the caller's process log, on step i.
+func (r *runner) nested(g *Graph, id string, admin bool, calleeVars, in map[string]string, prefix string, depth, i int) error {
 	if err := r.save(id, in); err != nil {
 		return err
 	}
@@ -285,10 +315,10 @@ func (r *runner) nested(g *Graph, id string, calleeVars, in map[string]string, p
 	}
 	log := r.stepLog(&r.run.Steps[i])
 	log.Info(r.run.Steps[i].Type+" entered", "process", id)
-	callerPID, callerVars, callerLog := r.pid, r.vars, r.log
-	r.pid, r.vars, r.log = id, calleeVars, processLogger(r.s, id, r.run.ID, ps)
+	callerPID, callerVars, callerLog, callerAdmin := r.pid, r.vars, r.log, r.admin
+	r.pid, r.vars, r.log, r.admin = id, calleeVars, processLogger(r.s, id, r.run.ID, ps), admin
 	err = r.walk(g, prefix, depth)
-	r.pid, r.vars, r.log = callerPID, callerVars, callerLog
+	r.pid, r.vars, r.log, r.admin = callerPID, callerVars, callerLog, callerAdmin
 	status := "ok"
 	if err != nil {
 		status = "failed"
@@ -436,6 +466,8 @@ func (r *runner) execNode(g *Graph, n *Node, step *Step) (string, map[string]str
 		results = map[string]string{"result": v}
 	case "wait":
 		results, err = waitStep(r.ctx, in)
+	case "webhook_start":
+		results, r.start = r.start, nil
 	default: // start
 		return n.Out[0], nil, nil
 	}

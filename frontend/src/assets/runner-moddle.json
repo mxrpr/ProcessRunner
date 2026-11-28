@@ -51,7 +51,9 @@
         { "name": "itemKey", "isAttr": true, "type": "String" },
         { "name": "indexKey", "isAttr": true, "type": "String" },
         { "name": "maxItems", "isAttr": true, "type": "String" },
-        { "name": "timerEnabled", "isAttr": true, "type": "String" }
+        { "name": "timerEnabled", "isAttr": true, "type": "String" },
+        { "name": "webhookEnabled", "isAttr": true, "type": "String" },
+        { "name": "webhookSecret", "isAttr": true, "type": "String" }
       ]
     },
     {

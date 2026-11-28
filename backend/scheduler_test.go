@@ -143,6 +143,10 @@ func TestSchedulerUsesSavedByRole(t *testing.T) {
 	gone := e.save(temp, "", timerXML("1m", true, ""))
 	code, body = e.do(root, "DELETE", "/api/users/temp", "")
 	expect(t, "delete temp", code, 204, body)
+	// A new account with the old name does not get the old one's timer, only what it saves itself.
+	code, body = e.do(root, "POST", "/api/users", `{"username":"temp","password":"password-temp","role":"admin"}`)
+	expect(t, "create temp again", code, 201, body)
+	again := e.save(e.login("temp"), "", timerXML("1m", true, ""))
 	// The same script process saved by an admin runs, as that admin.
 	rootScript := e.save(root, "", timerXML("1m", true, callTask("t", bash)))
 
@@ -155,12 +159,15 @@ func TestSchedulerUsesSavedByRole(t *testing.T) {
 	if runs := e.runsOf(gone); len(runs) != 0 {
 		t.Errorf("deleted user's process ran: %+v", runs)
 	}
+	if runs := e.runsOf(again); len(runs) != 1 || runs[0].Status != "ok" || runs[0].StartedBy != "scheduler:temp" {
+		t.Errorf("new temp's process: %+v", runs)
+	}
 	if runs := e.runsOf(rootScript); len(runs) != 1 || runs[0].Status != "ok" || runs[0].StartedBy != "scheduler:root" {
 		t.Errorf("admin's script process: %+v", runs)
 	}
 	for _, want := range []string{
-		`msg="scheduled run skipped" process=` + edScript + ` savedBy=ed reason="it reaches a run_bash_ps step`,
-		`msg="scheduled run skipped" process=` + gone + ` savedBy=temp reason="the user who saved it does not exist"`,
+		`msg="scheduled run skipped" process=` + edScript + ` savedBy=ed reason="the process reaches a run_bash_ps step and the user is not an admin"`,
+		`msg="scheduled run skipped" process=` + gone + ` savedBy=temp reason="the user does not exist"`,
 	} {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("log has no %s", want)

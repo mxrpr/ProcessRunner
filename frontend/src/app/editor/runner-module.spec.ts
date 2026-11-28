@@ -25,6 +25,16 @@ describe('createShape', () => {
     expect(runnerTypeOf(plain)?.type).toBe('start');
   });
 
+  it('creates a webhook start with a message definition and an empty runner:io for its outputs', () => {
+    const hook = create('webhook_start');
+    expect(hook.$type).toBe('bpmn:StartEvent');
+    expect(hook.eventDefinitions.map((d: any) => d.$type)).toEqual(['bpmn:MessageEventDefinition']);
+    expect(hook.eventDefinitions[0].$parent).toBe(hook);
+    expect(hook.extensionElements.values.map((v: any) => v.$type)).toEqual(['runner:Io']);
+    expect(runnerTypeOf(hook)?.type).toBe('webhook_start');
+    expect(timerDefinition(hook)).toBeUndefined();
+  });
+
   it('round-trips the schedule in bpmn:timeCycle', async () => {
     const start = create('timer_start');
     start.id = 'start';

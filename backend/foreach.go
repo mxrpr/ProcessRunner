@@ -22,7 +22,7 @@ const (
 // user-named outputs are not copied.
 func (r *runner) forEach(n *Node, prefix string, depth, i int) error {
 	id := n.Attrs["process"]
-	g, calleeVars, in, err := r.callee(n, depth, i)
+	g, calleeVars, in, admin, err := r.callee(n, depth, i)
 	if err != nil {
 		return err
 	}
@@ -42,7 +42,7 @@ func (r *runner) forEach(n *Node, prefix string, depth, i int) error {
 	for k, item := range items {
 		kv := maps.Clone(in)
 		kv[itemKey], kv[indexKey] = item, strconv.Itoa(k)
-		if err := r.nested(g, id, calleeVars, kv, prefix+strconv.Itoa(k)+"/", depth, i); err != nil {
+		if err := r.nested(g, id, admin, calleeVars, kv, prefix+strconv.Itoa(k)+"/", depth, i); err != nil {
 			return fmt.Errorf("item %d: %w", k, err)
 		}
 		for key := range collect {

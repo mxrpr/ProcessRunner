@@ -11,18 +11,23 @@ import (
 // maxScheduledRun caps a scheduled run, which has no request to end it: the longest a step may take.
 const maxScheduledRun = maxTimeoutSec * time.Second
 
-// scheduler starts the runs of the processes with a timer start event and timerEnabled="true". Each run
-// runs as the user who last saved the process (savedBy), with that user's current role.
+// scheduler starts the runs of the processes with a timer start event and timerEnabled="true", and the
+// webhook runs (webhook.go). Each run runs as the user who last saved the process (savedBy), with that
+// user's current role.
 type scheduler struct {
 	s *Store
 	a *Auth
+	// ctx ends the webhook runs; main sets it to the server's context before the server starts.
+	ctx context.Context
 
 	mu      sync.Mutex
 	timers  map[string]*timer // process id -> its timer, for the processes with a timer start event
 	running map[string]bool   // process ids with a scheduled run in progress
+	hooks   map[string]int    // process id -> its webhook runs in progress
+	closed  bool              // run is waiting for the runs to end: no new webhook run
 	gen     int64             // s.procGen the timers were read at
 	loaded  bool
-	wg      sync.WaitGroup // scheduled runs in progress
+	wg      sync.WaitGroup // scheduled and webhook runs in progress
 }
 
 // timer is one version of a timer process, parsed once.
@@ -33,10 +38,11 @@ type timer struct {
 }
 
 func newScheduler(s *Store, a *Auth) *scheduler {
-	return &scheduler{s: s, a: a, timers: map[string]*timer{}, running: map[string]bool{}}
+	return &scheduler{s: s, a: a, ctx: context.Background(), timers: map[string]*timer{}, running: map[string]bool{},
+		hooks: map[string]int{}}
 }
 
-// run checks once a second until ctx ends, then waits for the scheduled runs, which end with ctx.
+// run checks once a second until ctx ends, then waits for the scheduled and webhook runs, which end with it.
 func (sc *scheduler) run(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -44,6 +50,9 @@ func (sc *scheduler) run(ctx context.Context) {
 		sc.tick(ctx, time.Now())
 		select {
 		case <-ctx.Done():
+			sc.mu.Lock()
+			sc.closed = true // a webhook run must not join wg while it is waited for
+			sc.mu.Unlock()
 			sc.wg.Wait()
 			return
 		case <-t.C:
@@ -129,33 +138,22 @@ func (sc *scheduler) sync(now time.Time) {
 }
 
 // fire runs p (version g) as the user who last saved it, with that user's current role, and saves the run.
-// It skips the run, at warn, when that user no longer exists, may not run processes, or is not an admin
-// while p reaches a run_bash_ps step: a scheduled run never gets more rights than its user has now.
+// It skips the run, at warn, when canRun gives a reason: a background run never gets more rights than its
+// user has now.
 func (sc *scheduler) fire(ctx context.Context, p Process, g *Graph) {
-	role, ok := sc.a.role(p.SavedBy)
-	reason := ""
-	switch {
-	case !ok:
-		reason = "the user who saved it does not exist"
-	case roleRank[role] < roleRank["editor"]:
-		reason = "the user who saved it may not run processes"
-	case role != "admin":
-		script, err := reachesScript(sc.s, g)
-		if err != nil {
-			slog.Error("scheduled run: check for scripts", "process", p.ID, "err", err)
-			return
-		}
-		if script {
-			reason = "it reaches a run_bash_ps step and the user who saved it is not an admin"
-		}
+	script, err := reachesScript(sc.s, g)
+	if err != nil {
+		slog.Error("scheduled run: check for scripts", "process", p.ID, "err", err)
+		return
 	}
-	if reason != "" {
+	admin, reason := canRun(sc.a.roleAt(p.SavedBy, p.SavedAt), script)
+	if reason != nil {
 		slog.Warn("scheduled run skipped", "process", p.ID, "savedBy", p.SavedBy, "reason", reason)
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, maxScheduledRun)
 	defer cancel()
-	run := execute(ctx, sc.s, g, p, "scheduler:"+p.SavedBy, role == "admin")
+	run := execute(ctx, sc.s, g, p, "scheduler:"+p.SavedBy, admin, sc.a.adminAt)
 	if err := sc.s.SaveRun(run); err != nil {
 		slog.Error("save scheduled run", "run", run.ID, "process", p.ID, "err", err)
 	}

@@ -18,6 +18,7 @@ type apiEnv struct {
 	srv   *httptest.Server
 	s     *Store
 	sched *scheduler // not started: tests call tick
+	a     *Auth
 }
 
 func newAPI(t *testing.T) *apiEnv {
@@ -41,15 +42,22 @@ func newAPI(t *testing.T) *apiEnv {
 	sched := newScheduler(s, a)
 	srv := httptest.NewServer(routes(s, a, sched, static))
 	t.Cleanup(srv.Close)
-	return &apiEnv{t, srv, s, sched}
+	return &apiEnv{t, srv, s, sched, a}
 }
 
-// do sends a request with the session cookie (if any) and returns status and body.
-func (e *apiEnv) do(cookie, method, path, body string) (int, string) {
+// do sends a request with the session cookie (if any), a body as JSON and the header name, value pairs,
+// and returns status and body.
+func (e *apiEnv) do(cookie, method, path, body string, header ...string) (int, string) {
 	e.t.Helper()
 	req, err := http.NewRequest(method, e.srv.URL+path, strings.NewReader(body))
 	if err != nil {
 		e.t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for i := 0; i+1 < len(header); i += 2 {
+		req.Header.Set(header[i], header[i+1])
 	}
 	if cookie != "" {
 		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: cookie})
@@ -100,6 +108,53 @@ func expect(t *testing.T, what string, got, want int, body string) {
 	}
 }
 
+// The finding S-M2: a page on another port of the same host (same-site, so the SameSite=Strict cookie is
+// sent) must not change anything, neither with a form (text/plain) nor with fetch.
+func TestAPIRejectsCrossOriginAndNonJSON(t *testing.T) {
+	e := newAPI(t)
+	root := e.login("root")
+	evil := `{"username":"evil","password":"password-evil","role":"admin"}`
+	const other = "http://127.0.0.1:1" // the same host as the test server, another port
+
+	code, body := e.do(root, "POST", "/api/users", evil, "Content-Type", "text/plain")
+	expect(t, "form post", code, 415, body)
+	code, body = e.do(root, "POST", "/api/users", evil, "Content-Type", "application/x-www-form-urlencoded")
+	expect(t, "urlencoded form post", code, 415, body)
+	code, body = e.do(root, "POST", "/api/users", evil, "Sec-Fetch-Site", "cross-site")
+	expect(t, "cross-site fetch", code, 403, body)
+	code, body = e.do(root, "POST", "/api/users", evil, "Sec-Fetch-Site", "same-site", "Origin", other)
+	expect(t, "same-site fetch from another port", code, 403, body)
+	code, body = e.do(root, "POST", "/api/users", evil, "Origin", other) // a browser without Sec-Fetch-Site
+	expect(t, "old browser from another port", code, 403, body)
+	if body != `{"error":"cross-origin request refused"}`+"\n" {
+		t.Errorf("refusal body = %s", body)
+	}
+	for _, u := range e.a.Users() {
+		if u.Username == "evil" {
+			t.Fatal("a refused request created the user")
+		}
+	}
+	code, body = e.do(root, "POST", "/api/users", evil, "Content-Type", "application/json; charset=utf-8",
+		"Sec-Fetch-Site", "same-origin", "Origin", e.srv.URL)
+	expect(t, "same-origin JSON", code, 201, body)
+
+	login := `{"username":"ed","password":"password-ed"}`
+	code, body = e.do("", "POST", "/api/login", login, "Sec-Fetch-Site", "cross-site")
+	expect(t, "cross-site login", code, 403, body)
+	code, body = e.do("", "POST", "/api/login", login, "Content-Type", "text/plain")
+	expect(t, "form login", code, 415, body)
+	code, body = e.do(root, "POST", "/api/logout", "", "Origin", other)
+	expect(t, "logout from another port", code, 403, body)
+	code, body = e.do(root, "GET", "/api/me", "", "Sec-Fetch-Site", "cross-site")
+	expect(t, "cross-site GET (safe method)", code, 200, body)
+
+	hook := e.newHook(root, e.save(root, "", hookXML("", nil, hookOn)))
+	code, body = e.post(hook, "x", "Sec-Fetch-Site", "cross-site", "Origin", "https://elsewhere.example",
+		"Content-Type", "text/plain")
+	expect(t, "cross-site webhook", code, 202, body)
+	e.sched.wg.Wait()
+}
+
 func TestAPIRoles(t *testing.T) {
 	e := newAPI(t)
 	root, ed, vi := e.login("root"), e.login("ed"), e.login("vi")
@@ -147,8 +202,24 @@ func TestAPIRoles(t *testing.T) {
 
 	code, body = e.do(vi, "GET", "/api/users", "")
 	expect(t, "viewer users", code, 403, body)
-	code, body = e.do(ed, "PUT", "/api/processes/"+p.ID+"/data", `{"a":"1"}`)
-	expect(t, "editor put data", code, 200, body)
+	// Data reaches scripts as env vars, so only admins write the data of a process that reaches a script.
+	code, body = e.do(ed, "PUT", "/api/processes/"+p.ID+"/data", `{"a":"0"}`)
+	if code != 403 || !strings.Contains(body, "only admins may change the data") {
+		t.Errorf("editor put data of a script process: %d %s", code, body)
+	}
+	caller := e.save(root, "", doc(start, callTask("c", p.ID), stop, flow("start", "c"), flow("c", "stop")))
+	code, body = e.do(ed, "PUT", "/api/processes/"+caller+"/data", `{"a":"0"}`)
+	expect(t, "editor put data of a process that calls a script process", code, 403, body)
+	plain := e.save(root, "", plainXML)
+	code, body = e.do(ed, "PUT", "/api/processes/"+plain+"/data", `{"a":"1"}`)
+	expect(t, "editor put data of a process without scripts", code, 200, body)
+	if _, err := e.s.db.Exec(`UPDATE processes SET xml = '<broken' WHERE id = ?`, plain); err != nil {
+		t.Fatal(err)
+	}
+	code, body = e.do(ed, "PUT", "/api/processes/"+plain+"/data", `{"a":"0"}`)
+	expect(t, "editor put data of a process that does not parse", code, 403, body)
+	code, body = e.do(root, "PUT", "/api/processes/"+p.ID+"/data", `{"a":"1"}`)
+	expect(t, "admin put data", code, 200, body)
 	code, body = e.do(vi, "PUT", "/api/processes/"+p.ID+"/data", `{"a":"2"}`)
 	expect(t, "viewer put data", code, 403, body)
 	code, body = e.do("", "GET", "/api/processes/"+p.ID+"/data", "")
@@ -252,6 +323,65 @@ func TestAPISessionAndUsers(t *testing.T) {
 	expect(t, "delete user", code, 204, body)
 	code, body = e.do(newTok, "GET", "/api/me", "")
 	expect(t, "deleted user's session", code, 401, body)
+
+	// A new role or password ends the user's sessions; the role is the one set, the old password is dead.
+	code, body = e.do(root, "POST", "/api/users", `{"username":"new","password":"password-new","role":"editor"}`)
+	expect(t, "create user again", code, 201, body)
+	newTok = e.login("new")
+	code, body = e.do(root, "PUT", "/api/users/new", `{"role":"viewer"}`)
+	expect(t, "change role", code, 204, body)
+	code, body = e.do(newTok, "GET", "/api/me", "")
+	expect(t, "session after the role change", code, 401, body)
+	newTok = e.login("new") // the password is unchanged
+	code, body = e.do(newTok, "GET", "/api/me", "")
+	if code != 200 || body != `{"role":"viewer","username":"new"}`+"\n" {
+		t.Errorf("me after the role change: %d %s", code, body)
+	}
+	code, body = e.do(root, "PUT", "/api/users/new", `{"password":"second-password"}`)
+	expect(t, "change password", code, 204, body)
+	code, body = e.do(newTok, "GET", "/api/me", "")
+	expect(t, "session after the password change", code, 401, body)
+	code, body = e.do("", "POST", "/api/login", `{"username":"new","password":"password-new"}`)
+	expect(t, "old password", code, 401, body)
+	code, body = e.do("", "POST", "/api/login", `{"username":"new","password":"second-password"}`)
+	if code != 200 || body != `{"role":"viewer","username":"new"}`+"\n" { // the role stayed
+		t.Errorf("login with the new password: %d %s", code, body)
+	}
+	for in, want := range map[string]string{
+		`{}`:                   "role or password is required",
+		`{"role":"root"}`:      "role must be admin, editor or viewer",
+		`{"password":"short"}`: "password must be 8 to 72 bytes",
+		`{"role":"admin","password":"` + strings.Repeat("x", 73) + `"}`: "password must be 8 to 72 bytes",
+	} {
+		if code, body = e.do(root, "PUT", "/api/users/new", in); code != 400 || !strings.Contains(body, want) {
+			t.Errorf("PUT %s: %d %s, want 400 %s", in, code, body, want)
+		}
+	}
+	code, body = e.do("", "POST", "/api/login", `{"username":"new","password":"second-password"}`)
+	expect(t, "login after refused changes", code, 200, body) // a refused change changes nothing
+	code, body = e.do(root, "PUT", "/api/users/ghost", `{"role":"viewer"}`)
+	expect(t, "change unknown user", code, 404, body)
+	code, body = e.do(e.login("ed"), "PUT", "/api/users/new", `{"role":"admin"}`)
+	expect(t, "editor changes a role", code, 403, body)
+
+	// One admin always remains: of the two (root and the bootstrap admin), the second to go is refused.
+	code, body = e.do(root, "PUT", "/api/users/admin", `{"role":"editor"}`)
+	expect(t, "demote one of two admins", code, 204, body)
+	code, body = e.do(root, "PUT", "/api/users/root", `{"role":"editor"}`)
+	if code != 409 || !strings.Contains(body, "last admin") {
+		t.Errorf("demote the last admin: %d %s", code, body)
+	}
+	code, body = e.do(root, "PUT", "/api/users/root", `{"role":"admin","password":"password-root"}`)
+	expect(t, "last admin keeps the role, new password", code, 204, body)
+	root = e.login("root")
+	code, body = e.do(root, "DELETE", "/api/users/root", "")
+	expect(t, "delete yourself", code, 400, body)
+	if err := e.a.DeleteUser("root"); err != errLastAdmin {
+		t.Errorf("delete the last admin: %v", err)
+	}
+	if err := e.a.DeleteUser("admin"); err != nil { // an editor now
+		t.Errorf("delete a former admin: %v", err)
+	}
 
 	code, body = e.do(root, "POST", "/api/logout", "")
 	expect(t, "logout", code, 204, body)
@@ -437,7 +567,7 @@ func TestAPIDashboardLists(t *testing.T) {
 	}
 	run(a)
 	a2, b1 := run(a), run(b)
-	got := list() // right after the runs: the cached run index must see them
+	got := list() // right after the runs
 	if l := got[a].LastRun; l == nil || l.ID != a2.ID || l.Status != "ok" || !l.StartedAt.Equal(a2.StartedAt) {
 		t.Errorf("a lastRun = %+v, want %s", l, a2.ID)
 	}

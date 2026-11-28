@@ -22,15 +22,21 @@ describe('runnerTypeOf', () => {
     expect(service('foreach')?.type).toBe('for_each');
   });
 
-  it('tells a timer start from a plain start by its timer definition', () => {
+  it('tells a timer start and a webhook start from a plain start by their event definition', () => {
     const start = (defs: { $type: string }[]) => ({
       $type: 'bpmn:StartEvent',
       get: (n: string) => (n === 'eventDefinitions' ? defs : undefined),
     });
     expect(runnerTypeOf(start([{ $type: 'bpmn:TimerEventDefinition' }]))?.type).toBe('timer_start');
     expect(runnerTypeOf(start([]))?.type).toBe('start');
+    expect(runnerTypeOf(start([{ $type: 'bpmn:MessageEventDefinition' }]))?.type).toBe(
+      'webhook_start',
+    );
     // Another event definition is not ours.
-    expect(runnerTypeOf(start([{ $type: 'bpmn:MessageEventDefinition' }]))?.type).toBe('start');
+    expect(runnerTypeOf(start([{ $type: 'bpmn:SignalEventDefinition' }]))?.type).toBe('start');
+    // Only a start event: the definition of another event does not make it ours.
+    const end = { ...start([{ $type: 'bpmn:MessageEventDefinition' }]), $type: 'bpmn:EndEvent' };
+    expect(runnerTypeOf(end)?.type).toBe('stop');
   });
 
   it('tells if and else gateways apart by runner:kind', () => {

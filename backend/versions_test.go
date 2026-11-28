@@ -28,11 +28,16 @@ func TestMigrateVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id, want := range map[string]Process{"aa": {"aa", "A", "<a/>", "ann", 1}, "bb": {"bb", "B", "<b/>", "bob", 1}} {
-		if got, err := s.GetProcess(id); err != nil || got != want {
+	for id, want := range map[string]Process{"aa": {"aa", "A", "<a/>", "ann", 1, ""}, "bb": {"bb", "B", "<b/>", "bob", 1, ""}} {
+		got, err := s.GetProcess(id)
+		v, err2 := s.GetVersion(id, 1)
+		if err2 != nil || got.SavedAt != v.SavedAt { // checked below
+			t.Errorf("process %s saved at %q, its version at %q (%v)", id, got.SavedAt, v.SavedAt, err2)
+		}
+		if got.SavedAt = ""; err != nil || got != want {
 			t.Errorf("process %s = %+v (%v), want %+v", id, got, err, want)
 		}
-		v, err := s.GetVersion(id, 1)
+		v, err = s.GetVersion(id, 1)
 		if err != nil || v.Name != want.Name || v.XML != want.XML || v.SavedBy != want.SavedBy || v.Note != "" {
 			t.Errorf("version 1 of %s = %+v (%v)", id, v, err)
 		}
@@ -58,7 +63,8 @@ func TestUpdateProcessVersions(t *testing.T) {
 		if err != nil || got.CurrentVersion != want {
 			t.Fatalf("update %+v = %+v (%v), want version %d", p, got, err, want)
 		}
-		if stored, _ := s.GetProcess(p.ID); stored != got {
+		stored, _ := s.GetProcess(p.ID)
+		if stored.SavedAt = ""; stored != got { // only GetProcess reads SavedAt
 			t.Errorf("stored %+v, returned %+v", stored, got)
 		}
 	}

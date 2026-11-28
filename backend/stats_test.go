@@ -3,7 +3,6 @@ package main
 import (
 	"reflect"
 	"testing"
-	"time"
 )
 
 func TestParseCPU(t *testing.T) {
@@ -42,22 +41,5 @@ func TestParseFloats(t *testing.T) {
 	}
 	if _, err := parseFloats("1.0", 3); err == nil {
 		t.Error("too few: no error")
-	}
-}
-
-func TestCountRuns(t *testing.T) {
-	loc := time.FixedZone("x", 2*3600)
-	now := time.Date(2026, 11, 27, 1, 0, 0, 0, loc)
-	runs := []RunSummary{
-		{Status: "ok", StartedAt: time.Date(2026, 11, 26, 23, 59, 0, 0, loc), DurationMs: 9999},     // yesterday local time
-		{Status: "ok", StartedAt: time.Date(2026, 11, 26, 22, 30, 0, 0, time.UTC), DurationMs: 100}, // 00:30 local
-		{Status: "failed", StartedAt: time.Date(2026, 11, 27, 0, 50, 0, 0, loc), DurationMs: 201},
-	}
-	want := runStats{Total: 3, Today: 2, FailedToday: 1, Active: 4, AvgDurationMsToday: 150}
-	if got := countRuns(runs, 4, now); got != want {
-		t.Errorf("got %+v, want %+v", got, want)
-	}
-	if got := countRuns(nil, 0, now); got != (runStats{}) {
-		t.Errorf("no runs: %+v", got)
 	}
 }

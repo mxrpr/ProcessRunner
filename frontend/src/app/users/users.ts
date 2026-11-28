@@ -24,9 +24,34 @@ import { Api, errorText, Role, User } from '../api';
             <tr>
               <td>{{ u.username }}</td>
               <td>
-                <span class="badge">{{ u.role }}</span>
+                <select
+                  [ngModel]="u.role"
+                  (ngModelChange)="setRole(u, $event)"
+                  [attr.aria-label]="'Role of ' + u.username"
+                >
+                  <option value="viewer">viewer</option>
+                  <option value="editor">editor</option>
+                  <option value="admin">admin</option>
+                </select>
               </td>
               <td class="actions">
+                @if (passwordFor() === u.username) {
+                  <input
+                    type="password"
+                    [(ngModel)]="newPassword"
+                    (keyup.enter)="setPassword(u)"
+                    [attr.aria-label]="'New password of ' + u.username"
+                    autocomplete="new-password"
+                  />
+                  <button class="btn btn-primary btn-sm" (click)="setPassword(u)">Save</button>
+                  <button class="btn btn-secondary btn-sm" (click)="passwordFor.set(null)">
+                    Cancel
+                  </button>
+                } @else {
+                  <button class="btn btn-secondary btn-sm" (click)="askPassword(u)">
+                    Set password
+                  </button>
+                }
                 @if (u.username !== api.me()?.username) {
                   <button class="btn btn-danger btn-sm" (click)="remove(u)">Delete</button>
                 }
@@ -39,6 +64,7 @@ import { Api, errorText, Role, User } from '../api';
           }
         </tbody>
       </table>
+      <p class="muted">A new role or password logs that user out.</p>
     </div>
     <form class="card form-row" (ngSubmit)="create()">
       <h2>Add user</h2>
@@ -72,6 +98,9 @@ export class Users implements OnInit {
   protected api = inject(Api);
   users = signal<User[]>([]);
   error = signal('');
+  /** The user whose row shows the password field; null when none does. */
+  passwordFor = signal<string | null>(null);
+  newPassword = '';
   username = '';
   password = '';
   role: Role = 'viewer';
@@ -93,6 +122,36 @@ export class Users implements OnInit {
       next: () => {
         this.username = '';
         this.password = '';
+        this.load();
+      },
+      error: (e) => this.error.set(errorText(e)),
+    });
+  }
+
+  setRole(u: User, role: Role) {
+    this.error.set('');
+    // Shown at once; load() puts the server's role back when the change is refused.
+    this.users.update((list) => list.map((x) => (x === u ? { ...u, role } : x)));
+    this.api.updateUser(u.username, { role }).subscribe({
+      next: () => this.load(),
+      error: (e) => {
+        this.error.set(errorText(e));
+        this.load();
+      },
+    });
+  }
+
+  askPassword(u: User) {
+    this.newPassword = '';
+    this.passwordFor.set(u.username);
+  }
+
+  setPassword(u: User) {
+    this.error.set('');
+    this.api.updateUser(u.username, { password: this.newPassword }).subscribe({
+      next: () => {
+        this.passwordFor.set(null);
+        this.newPassword = '';
         this.load();
       },
       error: (e) => this.error.set(errorText(e)),

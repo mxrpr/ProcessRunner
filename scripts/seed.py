@@ -19,11 +19,12 @@ def api(method, path, body=None):
     except urllib.error.HTTPError as e:
         raise SystemExit(f"{method} {path}: {e.code} {e.read().decode()}")
 
-TAG = {"start": "startEvent", "timer": "startEvent", "stop": "endEvent", "if": "exclusiveGateway",
+TAG = {"start": "startEvent", "timer": "startEvent", "webhook": "startEvent", "stop": "endEvent", "if": "exclusiveGateway",
        "else": "exclusiveGateway", "switch": "exclusiveGateway", "bash": "scriptTask", "mail": "sendTask",
        "recv": "receiveTask", "ai": "serviceTask", "call": "callActivity", "http": "serviceTask", "set": "serviceTask",
        "transform": "serviceTask", "wait": "serviceTask", "foreach": "serviceTask"}
-SIZE = {"start": (36, 36), "timer": (36, 36), "stop": (36, 36), "if": (50, 50), "else": (50, 50), "switch": (50, 50)}
+SIZE = {"start": (36, 36), "timer": (36, 36), "webhook": (36, 36), "stop": (36, 36), "if": (50, 50), "else": (50, 50),
+        "switch": (50, 50)}
 
 def io(ins=(), outs=()):
     """A runner:io block: ins are (name, source, value), outs are (name, key)."""
@@ -34,8 +35,8 @@ def io(ins=(), outs=()):
 
 def xml(nodes, flows, settings=None):
     """nodes: (id, type, name, attrs, col, row[, (ins, outs)]), the last one a runner:io (see io()); a timer's
-    attrs has "cycle", its schedule. flows: (src, dst[, opts]), opts a dict of name, condition, order and
-    default (True: the default flow of a switch)."""
+    attrs has "cycle", its schedule; a webhook is a start event with a message definition. flows: (src, dst[, opts]),
+    opts a dict of name, condition, order and default (True: the default flow of a switch)."""
     flows = [(f[0], f[1], f[2] if len(f) > 2 else {}) for f in flows]
     default = {s: f"f{i}" for i, (s, d, o) in enumerate(flows) if o.get("default")}
     pos, out = {}, []
@@ -54,6 +55,8 @@ def xml(nodes, flows, settings=None):
         if t == "timer":
             body = (f'<bpmn:timerEventDefinition id="{nid}_td"><bpmn:timeCycle xsi:type="bpmn:tFormalExpression">'
                     f'{escape(cycle)}</bpmn:timeCycle></bpmn:timerEventDefinition>')
+        if t == "webhook":
+            body += f'<bpmn:messageEventDefinition id="{nid}_md"/>'
         out.append(f'<bpmn:{TAG[t]} id="{nid}" name={quoteattr(name)}{at}>{body}</bpmn:{TAG[t]}>')
     for i, (s, d, o) in enumerate(flows):
         at = "".join(f" runner:{k}={quoteattr(o[k])}" for k in ("condition", "order") if k in o)
@@ -295,3 +298,19 @@ create("18 Scheduled disk check (off by default)",
         ("crit", "hook"), ("warn", "hook"), ("hook", "post"), ("hook", "nohook"), ("post", "e"), ("nohook", "e"),
         ("ok", "e")],
        data={"webhook_url": ""})
+
+create("19 Webhook: ticket intake (off by default)",
+       [("s", "webhook", "POST a ticket", {}, 0, 1,
+         ([], [("json:title", "title"), ("json:priority", "priority"), ("header:User-Agent", "client")])),
+        ("route", "switch", "priority?", {}, 1, 1),
+        set_("hi", "queue = urgent", 2, 0, ("queue", "text", "urgent")),
+        set_("med", "queue = normal", 2, 1, ("queue", "text", "normal")),
+        set_("low", "queue = backlog", 2, 2, ("queue", "text", "backlog")),
+        set_("sum", "summary", 3, 1, ("summary", "text", "${title} → ${queue}")),
+        ("e", "stop", "Done", {}, 4, 1)],
+       [("s", "route"),
+        ("route", "hi", {"name": "high", "condition": "${priority} == high", "order": "1"}),
+        ("route", "med", {"name": "medium", "condition": "${priority} == medium", "order": "2"}),
+        ("route", "low", {"name": "default", "default": True}),
+        ("hi", "sum"), ("med", "sum"), ("low", "sum"), ("sum", "e")],
+       data={"title": "(no ticket yet)", "priority": "low"})

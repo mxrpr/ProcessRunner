@@ -162,6 +162,20 @@ describe('IoPanel', () => {
     expect(el.textContent).toContain('Output "a.0" exists already.');
   });
 
+  it('offers body, method and json:, header: and query: outputs for a webhook start, and no inputs', () => {
+    const { el, emitted, button, field } = create('webhook_start', { in: [], out: [] });
+    expect(el.textContent).toContain('No inputs.');
+    expect(field('body: data key')).toBeTruthy();
+    expect(field('method: data key')).toBeTruthy();
+    const kind = field('New output kind') as unknown as HTMLSelectElement;
+    expect([...kind.options].map((o) => o.value)).toEqual(['json:', 'header:', 'query:']);
+    kind.value = 'query:';
+    kind.dispatchEvent(new Event('change'));
+    field('New output name').value = 'source';
+    button('Add output').click();
+    expect(emitted).toEqual([{ in: [], out: [{ name: 'query:source', key: 'source' }] }]);
+  });
+
   it('adds callee-key and collect: outputs for for_each', () => {
     const { emitted, button, field } = create('for_each', { in: [], out: [] });
     const kind = field('New output kind') as unknown as HTMLSelectElement;

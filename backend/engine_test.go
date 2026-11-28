@@ -26,6 +26,9 @@ func newStore(t *testing.T, data map[string]string) *Store {
 	return s
 }
 
+// allAdmins is the adminAt of a run in which every process was saved by an admin.
+func allAdmins(user, at string) bool { return true }
+
 func script(id, body, extra string) string {
 	return fmt.Sprintf(`<bpmn:scriptTask id="%s" r:script="%s" %s/>`, id, body, extra)
 }
@@ -40,7 +43,7 @@ func mustRun(t *testing.T, s *Store, xml string) (*Run, map[string]string) {
 	if _, err := s.UpdateProcess(p, ""); err != nil {
 		t.Fatal(err)
 	}
-	run := execute(context.Background(), s, g, p, "tester", true)
+	run := execute(context.Background(), s, g, p, "tester", true, allAdmins)
 	data, err := s.LoadData("p1")
 	if err != nil {
 		t.Fatal(err)
@@ -335,7 +338,7 @@ func TestEngineRefusesCalledScriptWithoutAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := execute(context.Background(), s, g, Process{ID: "p1"}, "ed", false)
+	run := execute(context.Background(), s, g, Process{ID: "p1"}, "ed", false, allAdmins)
 	data, _ := s.LoadData(b)
 	if run.Status != "failed" || !strings.Contains(run.Error, "only admins") || data["x"] != "" {
 		t.Errorf("run = %+v data=%v", run, data)

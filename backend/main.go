@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -62,10 +63,11 @@ func main() {
 		fatal("load users", err)
 	}
 	go sampleCPU(cpuSampleEvery)
-	// SIGINT and SIGTERM (./stop.sh) cancel ctx: the scheduler stops and its runs are cancelled.
+	// SIGINT and SIGTERM (./stop.sh) cancel ctx: the scheduler stops and its runs and the webhook runs are cancelled.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	sched := newScheduler(store, auth)
+	sched.ctx = ctx
 	schedDone := make(chan struct{})
 	go func() {
 		sched.run(ctx)
@@ -119,15 +121,60 @@ func logRequests(next http.Handler) http.Handler {
 		sw := &statusWriter{ResponseWriter: w}
 		next.ServeHTTP(sw, r)
 		status := cmp.Or(sw.status, http.StatusOK) // no WriteHeader call means 200
-		level := slog.LevelInfo
-		if !strings.HasPrefix(r.URL.Path, "/api/") {
+		level, path := slog.LevelInfo, r.URL.Path
+		if !strings.HasPrefix(path, "/api/") {
 			level = slog.LevelDebug
 		} else if status == http.StatusForbidden {
 			level = slog.LevelWarn
 		}
-		slog.Log(r.Context(), level, "request", "method", r.Method, "path", r.URL.Path, "status", status,
+		if strings.HasPrefix(path, hookPath) {
+			path = hookPath + "[token]" // the token is a password: never in the log
+		}
+		slog.Log(r.Context(), level, "request", "method", r.Method, "path", path, "status", status,
 			"duration", time.Since(t0), "user", sw.user)
 	})
+}
+
+// route is an API route that needs a session with at least role.
+type route struct {
+	pattern, role string
+	handler       http.HandlerFunc
+}
+
+// apiRoutes are the routes behind a login. TestRouteRoles holds its own list of the roles: change both.
+func apiRoutes(h *api) []route {
+	return []route{
+		{"GET /api/me", "viewer", h.me},
+		{"GET /api/processes", "viewer", h.listProcesses},
+		{"POST /api/processes", "editor", h.createProcess},
+		{"GET /api/processes/deleted", "admin", h.listDeleted},
+		{"GET /api/processes/{id}", "viewer", h.getProcess},
+		{"PUT /api/processes/{id}", "editor", h.updateProcess},
+		{"DELETE /api/processes/{id}", "editor", h.deleteProcess},
+		{"POST /api/processes/{id}/undelete", "admin", h.undeleteProcess},
+		{"GET /api/processes/{id}/versions", "viewer", h.listVersions},
+		{"GET /api/processes/{id}/versions/{v}", "viewer", h.getVersion},
+		{"POST /api/processes/{id}/run", "editor", h.runProcess},
+		{"GET /api/processes/{id}/data", "viewer", h.getData},
+		{"PUT /api/processes/{id}/data", "editor", h.putData},
+		{"GET /api/processes/{id}/log", "viewer", h.getLog},
+		{"POST /api/processes/{id}/webhook", "editor", h.createWebhook},
+		{"DELETE /api/processes/{id}/webhook", "editor", h.deleteWebhook},
+		{"GET /api/runs", "viewer", h.listRuns},
+		{"GET /api/runs/active", "viewer", h.activeRuns},
+		{"GET /api/runs/{id}", "viewer", h.getRun},
+		{"GET /api/stats", "viewer", h.stats},
+		{"GET /api/users", "admin", h.listUsers},
+		{"POST /api/users", "admin", h.createUser},
+		{"PUT /api/users/{name}", "admin", h.updateUser},
+		{"DELETE /api/users/{name}", "admin", h.deleteUser},
+		{"GET /api/secrets", "editor", h.listSecrets},
+		{"PUT /api/secrets/{name}", "admin", h.putSecret},
+		{"DELETE /api/secrets/{name}", "admin", h.deleteSecret},
+		{"GET /api/settings", "editor", h.getSettings},
+		{"PUT /api/settings", "admin", h.putSettings},
+		{"GET /api/settings/history", "admin", h.settingsHistory},
+	}
 }
 
 func routes(s *Store, a *Auth, sched *scheduler, staticDir string) http.Handler {
@@ -135,36 +182,28 @@ func routes(s *Store, a *Auth, sched *scheduler, staticDir string) http.Handler 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/login", h.login)
 	mux.HandleFunc("POST /api/logout", h.logout)
-	mux.HandleFunc("GET /api/me", a.require("viewer", h.me))
-	mux.HandleFunc("GET /api/processes", a.require("viewer", h.listProcesses))
-	mux.HandleFunc("POST /api/processes", a.require("editor", h.createProcess))
-	mux.HandleFunc("GET /api/processes/deleted", a.require("admin", h.listDeleted))
-	mux.HandleFunc("GET /api/processes/{id}", a.require("viewer", h.getProcess))
-	mux.HandleFunc("PUT /api/processes/{id}", a.require("editor", h.updateProcess))
-	mux.HandleFunc("DELETE /api/processes/{id}", a.require("editor", h.deleteProcess))
-	mux.HandleFunc("POST /api/processes/{id}/undelete", a.require("admin", h.undeleteProcess))
-	mux.HandleFunc("GET /api/processes/{id}/versions", a.require("viewer", h.listVersions))
-	mux.HandleFunc("GET /api/processes/{id}/versions/{v}", a.require("viewer", h.getVersion))
-	mux.HandleFunc("POST /api/processes/{id}/run", a.require("editor", h.runProcess))
-	mux.HandleFunc("GET /api/processes/{id}/data", a.require("viewer", h.getData))
-	mux.HandleFunc("PUT /api/processes/{id}/data", a.require("editor", h.putData))
-	mux.HandleFunc("GET /api/processes/{id}/log", a.require("viewer", h.getLog))
-	mux.HandleFunc("GET /api/runs", a.require("viewer", h.listRuns))
-	mux.HandleFunc("GET /api/runs/active", a.require("viewer", h.activeRuns))
-	mux.HandleFunc("GET /api/runs/{id}", a.require("viewer", h.getRun))
-	mux.HandleFunc("GET /api/stats", a.require("viewer", h.stats))
-	mux.HandleFunc("GET /api/users", a.require("admin", h.listUsers))
-	mux.HandleFunc("POST /api/users", a.require("admin", h.createUser))
-	mux.HandleFunc("DELETE /api/users/{name}", a.require("admin", h.deleteUser))
-	mux.HandleFunc("GET /api/secrets", a.require("editor", h.listSecrets))
-	mux.HandleFunc("PUT /api/secrets/{name}", a.require("admin", h.putSecret))
-	mux.HandleFunc("DELETE /api/secrets/{name}", a.require("admin", h.deleteSecret))
-	mux.HandleFunc("GET /api/settings", a.require("editor", h.getSettings))
-	mux.HandleFunc("PUT /api/settings", a.require("admin", h.putSettings))
-	mux.HandleFunc("GET /api/settings/history", a.require("admin", h.settingsHistory))
+	// No session: the token is the credential. No method here, so another method gets 405, not the 404 below.
+	mux.HandleFunc(hookPath+"{token}", h.hook)
+	for _, rt := range apiRoutes(h) {
+		mux.HandleFunc(rt.pattern, a.require(rt.role, rt.handler))
+	}
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { httpError(w, http.StatusNotFound, "no such API route") })
 	mux.Handle("/", spa(staticDir))
-	return logRequests(mux)
+	return logRequests(sameOrigin().Handler(mux))
+}
+
+// sameOrigin refuses state-changing requests that a browser sends from another origin (CSRF): the
+// SameSite=Strict cookie is still sent from another port or a sibling subdomain of the same site. Webhooks
+// are called from elsewhere by design and carry their token instead of the cookie.
+// It reads Sec-Fetch-Site, or else compares Origin with Host. The dev server proxy (ng serve) keeps both,
+// as the browser sees its requests as same-origin.
+func sameOrigin() *http.CrossOriginProtection {
+	cop := http.NewCrossOriginProtection()
+	cop.AddInsecureBypassPattern(hookPath)
+	cop.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpError(w, http.StatusForbidden, "cross-origin request refused")
+	}))
+	return cop
 }
 
 // spa serves the built frontend and answers unknown paths with index.html (client-side routes).
@@ -218,7 +257,13 @@ func storeError(w http.ResponseWriter, err error) {
 	internalError(w, err)
 }
 
+// readJSON decodes the body into v. It must be sent as application/json: an HTML form cannot send that
+// type to another origin without a CORS preflight, which this server never allows.
 func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		httpError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return false
+	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(v); err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
@@ -269,16 +314,10 @@ func (h *api) listProcesses(w http.ResponseWriter, r *http.Request) {
 		internalError(w, err)
 		return
 	}
-	runs, err := h.s.RunIndex()
+	last, err := h.s.LastRuns()
 	if err != nil {
 		internalError(w, err)
 		return
-	}
-	last := map[string]*RunSummary{}
-	for i, r := range runs {
-		if l := last[r.ProcessID]; l == nil || r.ID > l.ID { // run ids sort by start time
-			last[r.ProcessID] = &runs[i]
-		}
 	}
 	type item struct {
 		ID      string      `json:"id"`
@@ -384,6 +423,31 @@ func reachesScript(s *Store, g *Graph) (bool, error) {
 	return false, nil
 }
 
+// The reasons why canRun refuses a run. They say "the user" because the caller knows which one is meant
+// (the one logged in, the one who saved the process, the one who created the webhook URL).
+var (
+	errNoUser     = errors.New("the user does not exist")
+	errMayNotRun  = errors.New("the user's role may not run processes")
+	errNeedsAdmin = errors.New("the process reaches a run_bash_ps step and the user is not an admin")
+)
+
+// canRun is the one rule for who may start a run, however it is started (by hand, timer, webhook): a user
+// with role ("" when the user does not exist, see Auth.roleAt) may run a process if the role is editor or
+// more, and admin when script (reachesScript of the process) is set. It returns whether the run starts
+// with admin rights, or the reason why it must not start. Inside the run, the engine lowers the rights
+// again for called processes (runner.callee).
+func canRun(role string, script bool) (admin bool, reason error) {
+	switch {
+	case role == "":
+		return false, errNoUser
+	case roleRank[role] < roleRank["editor"]:
+		return false, errMayNotRun
+	case script && role != "admin":
+		return false, errNeedsAdmin
+	}
+	return role == "admin", nil
+}
+
 func (h *api) createProcess(w http.ResponseWriter, r *http.Request) {
 	p, _, ok := h.checkedProcess(w, r)
 	if !ok {
@@ -403,7 +467,15 @@ func (h *api) getProcess(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, p)
+	has, err := h.s.HasWebhook(p.ID)
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Process
+		HasWebhook bool `json:"hasWebhook"` // a webhook URL exists; its token is never returned
+	}{p, has})
 }
 
 // updateProcess saves a new version. Restoring an old version is a save of its name and xml from the
@@ -481,20 +553,18 @@ func (h *api) runProcess(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	admin := currentUser(r).Role == "admin"
-	if !admin {
-		script, err := reachesScript(h.s, g)
-		if err != nil {
-			internalError(w, err)
-			return
-		}
-		if script {
-			httpError(w, http.StatusForbidden, "only admins may run processes with a run_bash_ps step, also inside called processes")
-			return
-		}
+	script, err := reachesScript(h.s, g)
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	admin, reason := canRun(currentUser(r).Role, script)
+	if reason != nil { // the route lets editors and admins in, so the reason is errNeedsAdmin
+		httpError(w, http.StatusForbidden, "only admins may run processes with a run_bash_ps step, also inside called processes")
+		return
 	}
 	// The run stops if the client goes away (r.Context is cancelled), and is logged as failed.
-	run := execute(r.Context(), h.s, g, p, currentUser(r).Username, admin)
+	run := execute(r.Context(), h.s, g, p, currentUser(r).Username, admin, h.a.adminAt)
 	if err := h.s.SaveRun(run); err != nil {
 		internalError(w, err)
 		return
@@ -557,6 +627,26 @@ func (h *api) putData(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if currentUser(r).Role != "admin" {
+		// Data reaches scripts as RUNNER_* env vars, also through the inputs of a call, so the data of a
+		// process that leads to a script is the admins'. One that no longer parses is closed too.
+		p, err := h.s.GetProcess(r.PathValue("id"))
+		if err != nil {
+			storeError(w, err)
+			return
+		}
+		script := true
+		if g, err := parseBPMN(p.XML); err == nil {
+			if script, err = reachesScript(h.s, g); err != nil {
+				internalError(w, err)
+				return
+			}
+		}
+		if script {
+			httpError(w, http.StatusForbidden, "only admins may change the data of a process with a run_bash_ps step, also inside called processes")
+			return
+		}
+	}
 	if err := h.s.ReplaceData(r.PathValue("id"), m); err != nil {
 		storeError(w, err)
 		return
@@ -591,6 +681,13 @@ func (h *api) listUsers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+const (
+	badPassword = "password must be 8 to 72 bytes"
+	badRole     = "role must be admin, editor or viewer"
+)
+
+func validPassword(pw string) bool { return len(pw) >= 8 && len(pw) <= 72 } // bcrypt uses at most 72 bytes
+
 func (h *api) createUser(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Username, Password, Role string }
 	if !readJSON(w, r, &in) {
@@ -599,10 +696,10 @@ func (h *api) createUser(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case !usernameRe.MatchString(in.Username):
 		httpError(w, http.StatusBadRequest, "username must be 1-64 characters of A-Z a-z 0-9 _ . -")
-	case len(in.Password) < 8 || len(in.Password) > 72: // bcrypt uses at most 72 bytes
-		httpError(w, http.StatusBadRequest, "password must be 8 to 72 bytes")
+	case !validPassword(in.Password):
+		httpError(w, http.StatusBadRequest, badPassword)
 	case roleRank[in.Role] == 0:
-		httpError(w, http.StatusBadRequest, "role must be admin, editor or viewer")
+		httpError(w, http.StatusBadRequest, badRole)
 	default:
 		err := h.a.AddUser(in.Username, in.Password, in.Role)
 		if errors.Is(err, errUserExists) {
@@ -615,15 +712,49 @@ func (h *api) createUser(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// updateUser changes the role, the password or both of a user ({"role"?, "password"?}; a field left out or
+// "" stays as it is). The user is logged out everywhere: a session must not outlive the old password or keep
+// showing the old role's pages.
+func (h *api) updateUser(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var in struct{ Role, Password string }
+	if !readJSON(w, r, &in) {
+		return
+	}
+	switch {
+	case in.Role == "" && in.Password == "":
+		httpError(w, http.StatusBadRequest, "role or password is required")
+	case in.Password != "" && !validPassword(in.Password):
+		httpError(w, http.StatusBadRequest, badPassword)
+	case in.Role != "" && roleRank[in.Role] == 0:
+		httpError(w, http.StatusBadRequest, badRole)
+	default:
+		if err := h.a.UpdateUser(name, in.Role, in.Password); err != nil {
+			userError(w, err)
+			return
+		}
+		slog.Info("user changed", "user", name, "role", in.Role, "password", in.Password != "", "by", currentUser(r).Username)
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// userError is storeError that also answers errLastAdmin, with 409.
+func userError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errLastAdmin) {
+		httpError(w, http.StatusConflict, err.Error())
+		return
+	}
+	storeError(w, err)
+}
+
 func (h *api) deleteUser(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	// Only admins get here, and they cannot delete themselves, so one admin always remains.
 	if name == currentUser(r).Username {
 		httpError(w, http.StatusBadRequest, "you cannot delete your own account")
 		return
 	}
-	if err := h.a.DeleteUser(name); err != nil {
-		storeError(w, err)
+	if err := h.a.DeleteUser(name); err != nil { // refuses the last admin
+		userError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

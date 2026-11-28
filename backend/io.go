@@ -17,8 +17,8 @@ type ioSpec struct {
 	extraIn  bool // user-named inputs: env vars of a script, callee data keys of a call or for_each
 	extraOut bool // user-named outputs: callee data keys of a call or for_each
 	kv       bool // kv:<name> and kv:* outputs from the key=value lines of the output text
-	// outPrefixes are user-named outputs <prefix><name> picked from the result (http_request's json: and
-	// header:, for_each's collect:).
+	// outPrefixes are user-named outputs <prefix><name> picked from the result (json: and header: of
+	// http_request and webhook_start, the latter's query:, for_each's collect:).
 	outPrefixes []string
 	// assign: each input is written to the data key of its name, in order (later inputs see the earlier
 	// values), with the extra source calc. No mapped outputs.
@@ -40,6 +40,8 @@ var ioSpecs = map[string]ioSpec{
 	"set_data":  {extraIn: true, assign: true},
 	"transform": {in: []string{"value"}, out: []string{"result"}},
 	"wait":      {in: []string{"seconds", "until"}, out: []string{"waitedSec"}},
+	// The outputs come from the request that started the run (webhook.go); any other run writes none.
+	"webhook_start": {out: []string{"body", "method"}, outPrefixes: []string{"json:", "header:", "query:"}},
 }
 
 // setIO sets n's parameter mapping from its runner:io elements, or converts the old attributes when it

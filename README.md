@@ -6,7 +6,7 @@ Draw a process in the browser with BPMN shapes, and the server runs it step by s
 - [Installation from source](#installation-from-source)
 - [Installation from Docker](#installation-from-docker)
 - [How to configure](#how-to-configure): server, sending email (SMTP), receiving email (IMAP), AI, HTTP requests, timers,
-  logging
+  webhooks, logging
 - [Examples](#examples)
 - [How to add new elements to the UI](#how-to-add-new-elements-to-the-ui)
 - [Reference](#reference)
@@ -26,6 +26,7 @@ element in the editor.
 |---|---|
 | start / stop | where a process begins and ends |
 | timer start | start the process on a schedule: every `10m`, or cron such as `*/15 * * * *` |
+| webhook start | start the process with an HTTP POST from another system; map the body, JSON values, headers and URL parameters to data |
 | if / else | branch on a condition such as `${usage} > 80`; chain `else` elements for else-if |
 | switch | multi-way branch: the first outgoing flow whose condition is true, else the default flow |
 | run_bash_ps | run a bash or PowerShell script; map stdout, stderr, the exit code and `key=value` lines to data (admin only) |
@@ -41,7 +42,7 @@ element in the editor.
 | comment | a free text note anywhere on the diagram; it needs no connection and the engine ignores it |
 
 In the editor each element type has its own icon, and its shape and palette icon are coloured by category: start
-(start, timer start), stop, decisions (if, else, switch), data & logic (set_data, transform, wait), integration
+(start, timer start, webhook start), stop, decisions (if, else, switch), data & logic (set_data, transform, wait), integration
 (http_request, send_mail, receive_mail), AI, processes (call_process, for_each) and scripts (run_bash_ps, admin only).
 The **Legend** in the bottom-left corner of the canvas lists the colours. A colour set on a shape in the diagram
 overrides its category colour.
@@ -69,12 +70,12 @@ Architecture:
 
 Everything is stored in one SQLite file, `DATA_DIR/runner.db` (no database server); process logs are plain files,
 and the key of the secret values is `DATA_DIR/secret.key`, see [Data directory and backup](docs/configuration.md#data-directory-and-backup). A run executes inside the HTTP request that
-started it; a scheduled run (timer start) runs in the background.
+started it; a scheduled run (timer start) and a webhook run (webhook start) run in the background.
 
 ## Installation from source
 
 Requirements: Linux (the dashboard stats read `/proc`, and the script runner uses Unix process groups),
-Go 1.25.5 or newer, Node.js 24 with npm, and `bash`. `pwsh` is optional and only needed for PowerShell steps.
+Go 1.27 or newer (an older Go 1.21+ downloads the 1.27.4 toolchain that `backend/go.mod` names by itself), Node.js 24 with npm, and `bash`. `pwsh` is optional and only needed for PowerShell steps.
 
 ```sh
 git clone https://github.com/mxrpr/ProcessRunner.git
@@ -91,8 +92,8 @@ After changing frontend code, run `(cd frontend && npx ng build)` or delete `fro
 once: `./start.sh` shows it, and it is also in `backend/data/server.log`. Log in at `http://<host>:8080`, then create
 your own users on the Users page.
 
-**Upgrading from a version that stored JSON files:** back up `backend/data` first (`cp -r backend/data
-backend/data.bak`), then restart with `./stop.sh && ./start.sh`. The first start imports everything into
+**Upgrading from a version that stored JSON files:** stop the server and back up `backend/data` first
+(`./stop.sh && cp -r backend/data backend/data.bak`), then start it with `./start.sh`. The first start imports everything into
 `backend/data/runner.db` and renames the old files to `*.migrated`; every process becomes version 1. It also creates
 `backend/data/secret.key`: back it up separately, as the secret values cannot be read without it. `SMTP_*` and
 `LOG_LEVEL` are imported into the Settings page once and then ignored, so remove them when the log says so.
@@ -105,8 +106,14 @@ cd backend && go run .                     # API on http://127.0.0.1:8080
 cd frontend && npx ng serve                # UI on http://localhost:4200, /api proxied to :8080
 ```
 
+The dev proxy passes the browser's same-origin headers on, so the server's cross-origin check (see
+[Reference](#reference)) lets the UI on :4200 through; a page on any other port is refused.
+
 Tests: `./run_tests.sh` runs the backend (`go vet`, `go test -race`) and frontend (unit tests and build) checks;
 `./run_tests.sh backend` and `./run_tests.sh frontend` run one side only.
+GitHub Actions (`.github/workflows/ci.yml`) runs the same checks on every push and pull request, plus `gofmt`,
+`govulncheck`, `npm audit` and a Docker build; Dependabot proposes dependency updates weekly. Make the `ci` checks
+required for `main` in the repository settings (branch protection) so a failing change cannot be merged.
 
 ## Installation from Docker
 
@@ -142,6 +149,10 @@ The full guide is in [docs/configuration.md](docs/configuration.md):
 
 - [Server](docs/configuration.md#server): environment variables (`ADDR`, `DATA_DIR`, `SECRET_KEY`), TLS proxy,
   backup
+- [Authentication and sessions](docs/configuration.md#authentication-and-sessions): login cookie, passwords, first
+  admin, reverse proxy
+- [Security model](docs/configuration.md#security-model): what each role may do, scripts, untrusted data, outgoing
+  requests
 - [Settings](docs/configuration.md#settings): global defaults for all processes, and the server log level
 - [Secrets](docs/configuration.md#secrets): storing passwords and API keys, bound to a host; encryption and its key
 - [Email: sending (SMTP)](docs/configuration.md#email-sending-smtp): settings for `send_mail`
@@ -150,6 +161,7 @@ The full guide is in [docs/configuration.md](docs/configuration.md):
 - [HTTP requests](docs/configuration.md#http-requests): API keys for `http_request`, bound to the URL's origin
 - [Timers / schedules](docs/configuration.md#timers--schedules): schedule syntax, `timerEnabled`, and whose role a
   scheduled run has (`savedBy`)
+- [Webhooks](docs/configuration.md#webhooks): the webhook URL, `webhookEnabled`, signed requests (GitHub), security
 - [Logging](docs/configuration.md#logging): server log and per-process logs
 
 ## Examples
@@ -182,9 +194,10 @@ python3 scripts/seed.py http://127.0.0.1:8080 admin '<password>'
 | 16 For each: double a list | `for_each` calling 05a once per item, with `collect:` and `count` | `items=1,2,3,4` gives `doubled_list=["2","4","6","8"]` (a JSON array of strings: data values are text) and `n=4` |
 | 17 Timer: heartbeat every minute (off by default) | timer start `1m`, then `set_data` with `calc` | each run: `beats` + 1, `last=alive`; turn on **Process settings → Timer → Enable schedule** |
 | 18 Scheduled disk check (off by default) | timer start `*/15 * * * *`, a script, a `switch` on the usage, an `if` and an HTTP POST | `level=ok`, `warning` (> 75 %) or `critical` (> 90 %); only warning and critical POST to `webhook_url`, and only when it is set |
+| 19 Webhook: ticket intake (off by default) | webhook start with `json:` and `header:` outputs, a `switch` on the priority, then `set_data` | turn on **Process settings → Webhook → Accept requests**, save, **Create URL**, then `curl -X POST -H 'Content-Type: application/json' -d '{"title":"Printer on fire","priority":"high"}' http://127.0.0.1:8080/api/hooks/<token>` gives `queue=urgent`, `summary=Printer on fire → urgent` and `client=curl/...` |
 
-Examples 01–05, 09, 16 and 18 contain script steps (16 calls 05a), so only an admin can run them; 10–15 and 17
-can be run by editors. 17 and 18 are seeded with the schedule off. To experiment, change the data on the
+Examples 01–05, 09, 16 and 18 contain script steps (16 calls 05a), so only an admin can run them; 10–15, 17 and 19
+can be run by editors. 17 and 18 are seeded with the schedule off, 19 with the webhook off and without a URL. To experiment, change the data on the
 editor's **Data** tab, for example `score=95` in 03 or `threshold=50` in 02, then run again.
 
 ## How to add new elements to the UI
@@ -194,22 +207,43 @@ the backend and frontend steps for a new element, and the security rules.
 
 ## Reference
 
+Every route, its role, body and answer are in the [API reference](docs/api.md). The role rules are explained in
+the [Security model](docs/configuration.md#security-model).
+
+All `/api/` requests with a body must send `Content-Type: application/json` (others get 415). A browser may not
+send a `POST`, `PUT` or `DELETE` from another origin, which includes another port of the same host: such a
+request gets 403. Webhook URLs (`/api/hooks/<token>`) are the exception; they accept any origin and body.
+
 ### Roles
 
 - `viewer`: read only.
 - `editor`: edit processes and their data, run processes without a `run_bash_ps` step (also none in a process
-  called through `call_process` or `for_each`).
+  called through `call_process` or `for_each`). The data of a process that reaches a `run_bash_ps` step is
+  admin only, because scripts read it as `RUNNER_*` variables.
 - `admin`: everything, including saving and running processes with `run_bash_ps`, and managing users, secrets and settings.
 
+Admin rights do not pass through a process that a non-admin saved last. When a run with admin rights (an
+admin's manual run, timer or webhook) calls a process through `call_process` or `for_each`, that process and
+everything it calls run with admin rights only if its last saver is an admin now. Otherwise the step fails if
+the called process reaches a `run_bash_ps` step, and names the process; an admin who saves that process again
+makes it run.
+
+Admins manage users on the Users page: add and delete, change a role, set a password. A new role or password
+logs that user out. The last admin cannot be deleted or get another role. A user name that is deleted and
+created again is a new account: timers and webhook URLs of the old account stay off until someone saves the
+process, or creates the URL, again.
+
 `send_mail`, `receive_mail`, `ai_prompt`, `http_request`, `set_data`, `transform`, `wait` and `switch` have no role
-restriction beyond `editor`. A scheduled run has the current role of the user who last saved the process, see
-[Timers / schedules](docs/configuration.md#timers--schedules).
+restriction beyond `editor`. A scheduled run and a webhook run have the current role of the user who last saved
+the process, see [Timers / schedules](docs/configuration.md#timers--schedules) and
+[Webhooks](docs/configuration.md#webhooks).
 
 ### Data
 
 Each process has its own data: a flat map of string keys (1-64 characters of `A-Z a-z 0-9 _ . -`) to string
 values. A run reads and writes the data of the process it runs; a deleted process keeps its data until it is
 undeleted, see [Versions and delete](#versions-and-delete). Edit it on the process page (`GET`/`PUT /api/processes/{id}/data`).
+`PUT` answers 403 for an editor when the process reaches a `run_bash_ps` step, also through called processes.
 
 Older versions stored JSON files, the oldest one global `data.json`. They are imported once, see
 [Data directory and backup](docs/configuration.md#data-directory-and-backup).
@@ -223,6 +257,7 @@ What an element reads from and writes to the process data is its parameter mappi
 |---|---|---|
 | start | `bpmn:StartEvent` | |
 | timer start | `bpmn:StartEvent` with a `bpmn:timerEventDefinition` | the schedule in `bpmn:timeCycle`; process setting `timerEnabled` |
+| webhook start | `bpmn:StartEvent` with a `bpmn:messageEventDefinition` | process settings `webhookEnabled` and `webhookSecret`; the URL is not in the XML, see [Webhook API](#webhook-api) |
 | stop | `bpmn:EndEvent` | |
 | if | `bpmn:ExclusiveGateway runner:kind="if"` | two flows: the true target and an `else` |
 | else | `bpmn:ExclusiveGateway runner:kind="else"` | with a condition (else-if) two flows like `if`; without one a plain else, one flow |
@@ -273,6 +308,14 @@ What an element reads from and writes to the process data is its parameter mappi
 - A timer start starts the process on its schedule (`bpmn:timeCycle`: an interval such as `10m`, at least `30s`,
   or a 5-field cron expression in the server's local time) when the process setting `timerEnabled` is `true`. The
   schedule is checked on save. See [Timers / schedules](docs/configuration.md#timers--schedules).
+- A webhook start starts the process when its webhook URL gets a `POST` and the process setting `webhookEnabled`
+  is `true`, see [Webhook API](#webhook-api). Its outputs come from that request: `body` (the first 64 KiB of
+  the body as text), `method`, `json:<path>` (from a JSON body of up to 1 MiB; path as for `http_request`),
+  `header:<Name>` (several values joined with `, `) and `query:<name>` (a URL parameter, its first value). An
+  output that the request does not have is not written, so the data key keeps its old value: reset it in the
+  process when that matters. Values are cut at 64 KiB, bytes that are not UTF-8 become `�` and NUL bytes are
+  dropped. A start event has a timer or a message definition, not both. Run by hand or through `call_process`,
+  a webhook start writes nothing.
 - `receive_mail` logs in to IMAP on every poll, searches INBOX for UNSEEN mail (plus the From and Subject
   "contains" filters), takes the oldest match and marks it `\Seen`. `from` is the address, `body` the text/plain
   part (or the raw mail when there is none; first 64 KiB), `date` RFC 3339 in UTC.
@@ -324,6 +367,7 @@ calculation.
 | call_process | user-named: callee data keys | user-named: callee data keys, each copied to a caller key |
 | for_each | `items` (required), plus user-named: callee data keys | `count`, `collect:<calleeKey>` (a JSON array), user-named: callee data keys |
 | http_request | `url` (required), `method`, `headers`, `body` | `status`, `body`, `json:<path>`, `header:<Name>` |
+| webhook start | none | `body`, `method`, `json:<path>`, `header:<Name>`, `query:<name>` (of the request that started the run) |
 | set_data | user-named: each one a data key to set, source `data`, `text` or `calc` | none: each input is written to the data key of its name |
 | transform | `value` (required) | `result` |
 | wait | `seconds` or `until` (exactly one) | `waitedSec` |
@@ -406,6 +450,8 @@ only sent to the host it is bound to. A called process uses its own settings and
 | `logEnabled` | `true` (default) or `false`: write the process log (see below) |
 | `logLevel` | `debug`, `info` (default), `warn` or `error` |
 | `timerEnabled` | `true` or `false` (default): run the process on its timer start's schedule |
+| `webhookEnabled` | `true` or `false` (default): start the process when its webhook URL gets a `POST` |
+| `webhookSecret` | optional secret (bound to the host `webhook`): requests must be signed with it in `X-Hub-Signature-256` |
 
 AI providers:
 
@@ -421,7 +467,8 @@ AI providers:
 The server log goes to stderr (`./start.sh` appends it to `backend/data/server.log`) as `log/slog` text lines
 (`time=... level=INFO msg=... key=value`), from the level of the setting `serverLogLevel` up (default `info`;
 a change on the Settings page applies at once): startup, every API request (method, path,
-status, duration, user; 403 at warn; static files only at debug), logins (failures at warn; never the password),
+status, duration, user; 403 at warn; static files only at debug; a webhook URL as `/api/hooks/[token]`), every
+webhook call (`msg=webhook` with the process and the status, 4xx at warn; never the token or the body), logins (failures at warn; never the password),
 run start and finish, and internal errors. The first-start admin password line goes to stdout as before.
 
 Each process also has its own log, `DATA_DIR/logs/<processId>.log` (mode 0600), at its `logLevel` (its own, else
@@ -449,21 +496,60 @@ All `GET`, for any logged-in user:
 
 - `/api/processes`: `[{id, name, lastRun: {id, status, startedAt} | null, nextRun}]`, sorted by name; `nextRun` is
   the time of the next scheduled run, `null` without an enabled timer start. `GET /api/processes/{id}` also has
-  `savedBy`, the user who last saved the process, and `currentVersion`.
+  `savedBy`, the user who last saved the process, `currentVersion`, and `hasWebhook` (a webhook URL exists).
 - `/api/runs`: the newest 50 runs of all processes (each with `processId`); `?process=<id>` gives the newest
   100 runs of one process.
 - `/api/runs/active`: runs in progress, oldest first:
   `[{id, processId, processName, startedBy, startedAt, currentNodeId, currentNodeName, stepCount}]`.
   Runs execute inside the `POST /api/processes/{id}/run` request; the run record has `startedBy` (username, or
-  `scheduler:<username>` for a scheduled run, which runs in the background) and `version`, the process version
-  that ran (missing on runs from before versions existed).
+  `scheduler:<username>` for a scheduled run and `webhook:<username>` for a webhook run, which run in the
+  background) and `version`, the process version that ran (missing on runs from before versions existed).
 - `/api/stats`:
   `{host: {cpuPercent, memTotalBytes, memUsedBytes, load1, load5, load15, uptimeSec, diskTotalBytes, diskFreeBytes, numCPU},
   server: {pid, uptimeSec, rssBytes, heapBytes, goroutines, goVersion},
   runs: {total, today, failedToday, active, avgDurationMsToday}, processes}`.
   Host values come from `/proc` (Linux; a value that cannot be read is 0) and the disk of `DATA_DIR`;
   CPU is sampled every 5 s (0 until the second sample). "Today" starts at local midnight. A run's duration is
-  the sum of its top-level steps. Run counts are cached for 10 s and refreshed after every new run.
+  the sum of its top-level steps; "today" counts the runs whose id (start time in nanoseconds) is after midnight.
+
+### Webhook API
+
+Each process can have one webhook URL, `/api/hooks/<token>`. The token (32 random bytes) is not in the BPMN XML
+and the database holds only its SHA-256, so the URL can be shown only when it is created.
+
+- `POST /api/processes/{id}/webhook` (editor; admin when the process reaches a `run_bash_ps` step): creates the
+  URL, or replaces it (the old one stops working at once), and returns `{path: "/api/hooks/<token>"}`, once.
+- `DELETE /api/processes/{id}/webhook` (editor): removes it; 404 when there is none.
+- `POST /api/hooks/<token>` (no login; the body is free, at most 1 MiB): starts a run in the background and
+  answers `202 {runId}` at once. The run is in `/api/runs/active` while it runs and in `/api/runs/{runId}` once
+  it has finished. The request's values are the outputs of the webhook start, written to the data as the first
+  step of the run.
+
+| Status | When |
+|---|---|
+| 202 | the run was started |
+| 401 | `webhookSecret` is set and `X-Hub-Signature-256` is missing or wrong (or the secret is gone or not bound to `webhook`) |
+| 403 | the user who last saved the process, or the one who created the URL, may not run it (the rules of a scheduled run; the reason is in the server log) |
+| 404 | unknown token, deleted process, `webhookEnabled` not `true`, or the start is not a webhook start: the same answer for all |
+| 405 | any method but `POST` |
+| 413 | body over 1 MiB |
+| 429 | 4 webhook runs of this process are in progress (there is no queue: send it again later) |
+| 503 | the server is shutting down |
+
+With `webhookSecret` the request must carry `X-Hub-Signature-256: sha256=<hex>`, the HMAC-SHA256 of the raw body
+with the secret's value as the key (GitHub's format), compared in constant time. The secret must be bound to the
+host `webhook`: it is not sent anywhere, and no other secret can be used, so a process cannot be used to test
+guesses of a mail password or an API key.
+
+Security: the URL is a password. Anyone who has it can start the process with the rights of the user who last
+saved it, so keep it out of chats and tickets, create a new URL when it may have leaked (also after adding a
+script step to a process whose URL others know), and use `webhookSecret` when the sender can sign (GitHub).
+Put the server behind TLS when the URL is used from other machines. The request's values are untrusted data:
+scripts get them only as environment variables (never in the script text), but a process that puts them into
+an `http_request` URL or header, a mail or a prompt passes them on as they are. Webhook runs of one process
+that overlap share its data like any concurrent runs: each run reads the data once at its start and sees its
+own writes, and the stored value of a key is the last one written. A deleted process keeps its URL, which
+works again after an undelete. See [Webhooks](docs/configuration.md#webhooks).
 
 ### Versions and delete
 
@@ -477,14 +563,15 @@ There is no restore route: the editor loads the old version and saves it as a ne
 `restored from version N`), so the usual save checks apply, such as the admin-only `run_bash_ps`.
 
 `DELETE /api/processes/{id}` (editor) is a soft delete: the process is then not found anywhere (list, editor,
-runs, schedule, `call_process`/`for_each`, data, log), but its versions, data, log files and runs are kept.
+runs, schedule, webhook, `call_process`/`for_each`, data, log), but its versions, data, log files and runs are kept.
 Admins see deleted processes on the Processes page: `GET /api/processes/deleted` gives `[{id, name, deletedAt}]`,
 `POST /api/processes/{id}/undelete` brings one back with everything it had.
 
 ### Settings (API)
 
 The global settings are a flat JSON object of setting name to value; a setting that is not set is missing.
-The names are those of the [process settings](#process-settings) without `timerEnabled`, plus `serverLogLevel`
+The names are those of the [process settings](#process-settings) without `timerEnabled`, `webhookEnabled` and
+`webhookSecret`, plus `serverLogLevel`
 (`debug`, `info` (default), `warn`, `error`). Secrets are named, never stored here.
 
 - `GET /api/settings` (editor): the settings; the editor shows them as the defaults of empty process settings.
@@ -496,12 +583,27 @@ The names are those of the [process settings](#process-settings) without `timerE
   `changedBy` is `env import` for the one-time import of the old environment variables, see
   [Server](docs/configuration.md#server).
 
+### Users (API)
+
+Admin only; the Users page uses it.
+
+- `GET /api/users`: `[{username, role}]`.
+- `POST /api/users` with `{username, password, role}`: 201; the name is 1-64 characters of `A-Z a-z 0-9 _ . -`,
+  the password 8 to 72 bytes, the role `admin`, `editor` or `viewer`. 409 when the name is taken.
+- `PUT /api/users/{name}` with `{"role"?: ..., "password"?: ...}`: 204; sets the role, the password or both
+  (same rules as above) and logs that user out. 409 when it would take the role from the last admin.
+- `DELETE /api/users/{name}`: 204, and that user is logged out. 400 for your own account, 409 for the last admin.
+
+Timers and webhook URLs belong to the account, not to the name, see [Roles](#roles): change a role or
+password with `PUT` and they keep working; delete the user and create the name again and they stay off.
+
 ### Secrets (API)
 
 Admins manage secrets on the Secrets page (`PUT`/`DELETE /api/secrets/{name}`, body `{value,host}`);
 editors can list names and hosts (`GET /api/secrets`), never values. Each secret is bound to one host:
-`host:port` for SMTP and IMAP (with the default port filled in), the exact base URL for AI, or the
-request URL's origin `scheme://host[:port]` (lower case) for `http_request`.
+`host:port` for SMTP and IMAP (with the default port filled in), the exact base URL for AI, the
+request URL's origin `scheme://host[:port]` (lower case) for `http_request`, or the word `webhook` for a
+`webhookSecret` (which is only compared, never sent).
 Editors can change process settings, so the engine uses a secret only when the process's
 host:port, base URL or request origin matches the binding exactly; otherwise the step fails. That the secrets
 named in the process settings and in `http_request` steps exist is checked on save. Secret values never go into

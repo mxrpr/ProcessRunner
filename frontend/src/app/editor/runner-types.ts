@@ -3,6 +3,8 @@ export type RunnerType =
   | 'start'
   /** A start event with a timer definition; the backend's type is start. */
   | 'timer_start'
+  /** A start event with a message definition: an HTTP POST to the process's webhook URL starts it. */
+  | 'webhook_start'
   | 'stop'
   | 'if'
   | 'else'
@@ -32,8 +34,8 @@ export interface RunnerTypeDef {
   type: RunnerType;
   bpmnType: string;
   kind?: 'if' | 'else' | 'switch' | 'ai' | 'http' | 'set' | 'transform' | 'wait' | 'foreach';
-  /** A start event with a bpmn:TimerEventDefinition. */
-  timer?: boolean;
+  /** The event definition that makes a start event this type: a timer, or a message (webhook start). */
+  eventDefinition?: 'bpmn:TimerEventDefinition' | 'bpmn:MessageEventDefinition';
   icon: string;
   title: string;
   /** Settings that are not data, edited as runner:* attributes. */
@@ -47,7 +49,8 @@ export interface RunnerTypeDef {
   extraOutputs?: boolean;
   /** kv:<name> and kv:* outputs from the key=value lines of the output text. */
   kv?: boolean;
-  /** User-named outputs <prefix><name> picked from the result: http_request's json: and header:, for_each's collect:. */
+  /** User-named outputs <prefix><name> picked from the result: json: and header: of http_request and
+   * webhook_start, the latter's query:, for_each's collect:. */
   outputPrefixes?: string[];
   /** Each input is written to the data key of its name, in order, with the extra source calc; no outputs. */
   assign?: boolean;
@@ -72,12 +75,23 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
   {
     type: 'timer_start',
     bpmnType: 'bpmn:StartEvent',
-    timer: true,
+    eventDefinition: 'bpmn:TimerEventDefinition',
     icon: 'bpmn-icon-start-event-timer',
     title: 'Timer start',
     fields: ['timeCycle'],
     inputs: [],
     outputs: [],
+  },
+  {
+    type: 'webhook_start',
+    bpmnType: 'bpmn:StartEvent',
+    eventDefinition: 'bpmn:MessageEventDefinition',
+    icon: 'bpmn-icon-start-event-message',
+    title: 'Webhook start (HTTP POST)',
+    fields: [],
+    inputs: [],
+    outputs: ['body', 'method'],
+    outputPrefixes: ['json:', 'header:', 'query:'],
   },
   {
     type: 'stop',
@@ -263,18 +277,27 @@ interface BusinessObject {
 export function runnerTypeOf(bo: BusinessObject | undefined): RunnerTypeDef | undefined {
   if (!bo) return undefined;
   const kind = KINDED.has(bo.$type) ? bo.get('runner:kind') : undefined;
-  const timer = !!timerDefinition(bo);
+  const event = eventDefinition(bo)?.$type;
   return RUNNER_TYPES.find(
-    (t) => t.bpmnType === bo.$type && t.kind === kind && !!t.timer === timer,
+    (t) => t.bpmnType === bo.$type && t.kind === kind && t.eventDefinition === event,
   );
 }
 
-/** The bpmn:TimerEventDefinition of a start event, which holds its schedule in timeCycle. */
-export function timerDefinition<T extends BusinessObject>(bo: T): T | undefined {
+/** Event definitions that pick our type of a start event; one that is not ours leaves it a plain start. */
+const EVENT_DEFINITIONS = new Set<string | undefined>(RUNNER_TYPES.map((t) => t.eventDefinition));
+
+/** The event definition of a start event that picks its type: a timer or a message. */
+function eventDefinition<T extends BusinessObject>(bo: T): T | undefined {
   if (bo.$type !== 'bpmn:StartEvent') return undefined;
-  return (bo.get('eventDefinitions') as T[] | undefined)?.find(
-    (d) => d.$type === 'bpmn:TimerEventDefinition',
+  return (bo.get('eventDefinitions') as T[] | undefined)?.find((d) =>
+    EVENT_DEFINITIONS.has(d.$type),
   );
+}
+
+/** The bpmn:TimerEventDefinition of a timer start, which holds its schedule in timeCycle. */
+export function timerDefinition<T extends BusinessObject>(bo: T): T | undefined {
+  const def = eventDefinition(bo);
+  return def?.$type === 'bpmn:TimerEventDefinition' ? def : undefined;
 }
 
 /** Diagram a new process starts from: one start event. */

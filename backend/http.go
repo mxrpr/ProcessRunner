@@ -47,6 +47,23 @@ func origin(u *url.URL) string {
 	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
+// expandHeaders expands ${key} in each line of the headers text on its own and refuses a value with a line
+// break, so data (say from a webhook request) cannot add a header line of its own.
+func expandHeaders(text string, vars map[string]string) (string, error) {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		v, err := expand(line, vars)
+		if err != nil {
+			return "", fmt.Errorf("headers: %w", err)
+		}
+		if strings.ContainsAny(v, "\r\n") {
+			return "", fmt.Errorf("headers: a data value in line %d contains a line break", i+1)
+		}
+		lines[i] = v
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
 // parseHeaders parses the headers input: one "Name: value" per line, empty lines skipped.
 func parseHeaders(s string) (http.Header, error) {
 	h := http.Header{}
@@ -86,7 +103,15 @@ func (r *runner) httpStep(n *Node, in map[string]string) (map[string]string, err
 	if err != nil {
 		return nil, err
 	}
-	hdr, err := parseHeaders(in["headers"])
+	headers := in["headers"]
+	for _, i := range n.Inputs {
+		if i.Name == "headers" && i.Source == "text" {
+			if headers, err = expandHeaders(i.Value, r.vars); err != nil {
+				return nil, err
+			}
+		}
+	}
+	hdr, err := parseHeaders(headers)
 	if err != nil {
 		return nil, err
 	}
@@ -126,10 +151,18 @@ func (r *runner) httpStep(n *Node, in map[string]string) (map[string]string, err
 		return nil, requestError(ctx, timeout, err)
 	}
 	res := map[string]string{"status": strconv.Itoa(resp.StatusCode), "body": string(b[:min(len(b), maxOutput)])}
-	doc, jsonErr := decodeJSON(b) // a body that is not JSON (or was cut at maxHTTPRead) writes no json: output
+	pickOutputs(n, res, resp.Header, b)
+	return res, nil
+}
+
+// pickOutputs adds n's mapped header:<Name> and json:<path> outputs to res, from the headers hdr and the JSON
+// body b of a response (http_request) or a request (webhook_start). One that is not there is not added; a
+// body that is not JSON (or was cut) adds no json: output.
+func pickOutputs(n *Node, res map[string]string, hdr http.Header, b []byte) {
+	doc, jsonErr := decodeJSON(b)
 	for _, o := range n.Outputs {
-		if name, ok := strings.CutPrefix(o.Name, "header:"); ok && len(resp.Header.Values(name)) > 0 {
-			res[o.Name] = strings.Join(resp.Header.Values(name), ", ")
+		if name, ok := strings.CutPrefix(o.Name, "header:"); ok && len(hdr.Values(name)) > 0 {
+			res[o.Name] = strings.Join(hdr.Values(name), ", ")
 		}
 		if path, ok := strings.CutPrefix(o.Name, "json:"); ok && jsonErr == nil {
 			if v, err := jsonPath(doc, path); err == nil {
@@ -137,7 +170,6 @@ func (r *runner) httpStep(n *Node, in map[string]string) (map[string]string, err
 			}
 		}
 	}
-	return res, nil
 }
 
 func requestError(ctx context.Context, timeout int, err error) error {

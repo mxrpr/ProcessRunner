@@ -24,6 +24,8 @@ type User struct {
 	Username string `json:"username"`
 	Hash     string `json:"hash"`
 	Role     string `json:"role"`
+	// CreatedAt is when the account was created (RFC 3339, UTC); "" for accounts from before it was recorded.
+	CreatedAt string `json:"-"`
 }
 
 type session struct {
@@ -72,7 +74,10 @@ func (a *Auth) saveLocked() error {
 	return a.store.SaveUsers(list)
 }
 
-var errUserExists = errors.New("user already exists")
+var (
+	errUserExists = errors.New("user already exists")
+	errLastAdmin  = errors.New("the last admin cannot be deleted or get another role")
+)
 
 // AddUser expects input already validated by the API layer.
 func (a *Auth) AddUser(name, password, role string) error {
@@ -85,7 +90,7 @@ func (a *Auth) AddUser(name, password, role string) error {
 	if _, ok := a.users[name]; ok {
 		return errUserExists
 	}
-	a.users[name] = User{Username: name, Hash: string(hash), Role: role}
+	a.users[name] = User{Username: name, Hash: string(hash), Role: role, CreatedAt: nowNano()}
 	if err := a.saveLocked(); err != nil {
 		delete(a.users, name)
 		return err
@@ -93,6 +98,26 @@ func (a *Auth) AddUser(name, password, role string) error {
 	return nil
 }
 
+// lastAdminLocked reports whether name is the only admin.
+func (a *Auth) lastAdminLocked(name string) bool {
+	for _, u := range a.users {
+		if u.Role == "admin" && u.Username != name {
+			return false
+		}
+	}
+	return a.users[name].Role == "admin"
+}
+
+// dropSessionsLocked logs user name out everywhere.
+func (a *Auth) dropSessionsLocked(name string) {
+	for t, s := range a.sessions {
+		if s.username == name {
+			delete(a.sessions, t)
+		}
+	}
+}
+
+// DeleteUser refuses the last admin (errLastAdmin); the check and the delete are one step under the lock.
 func (a *Auth) DeleteUser(name string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -100,16 +125,51 @@ func (a *Auth) DeleteUser(name string) error {
 	if !ok {
 		return ErrNotFound
 	}
+	if a.lastAdminLocked(name) {
+		return errLastAdmin
+	}
 	delete(a.users, name)
 	if err := a.saveLocked(); err != nil {
 		a.users[name] = u
 		return err
 	}
-	for t, s := range a.sessions {
-		if s.username == name {
-			delete(a.sessions, t)
+	a.dropSessionsLocked(name)
+	return nil
+}
+
+// UpdateUser sets the role and the password of user name ("" keeps the old one) and ends that user's
+// sessions. It expects input already validated by the API layer, and refuses to take the admin role from
+// the last admin (errLastAdmin). The account keeps its creation time: it is still the same user.
+func (a *Auth) UpdateUser(name, role, password string) error {
+	var hash []byte
+	if password != "" {
+		var err error
+		if hash, err = bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost); err != nil {
+			return err
 		}
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	old, ok := a.users[name]
+	if !ok {
+		return ErrNotFound
+	}
+	u := old
+	if role != "" {
+		if role != "admin" && a.lastAdminLocked(name) {
+			return errLastAdmin
+		}
+		u.Role = role
+	}
+	if hash != nil {
+		u.Hash = string(hash)
+	}
+	a.users[name] = u
+	if err := a.saveLocked(); err != nil {
+		a.users[name] = old
+		return err
+	}
+	a.dropSessionsLocked(name)
 	return nil
 }
 
@@ -125,13 +185,28 @@ func (a *Auth) Users() []User {
 	return list
 }
 
-// role returns the current role of user name; false when there is no such user.
-func (a *Auth) role(name string) (string, bool) {
+// roleAt returns the current role of the user name who did something at time at (saved a process version,
+// created a webhook URL; RFC 3339), or "" when that user does not exist now. An account created after at
+// is another user with a name that was used before: it does not get what the old account left behind.
+// shortcut: users are told apart by name and creation time, so a save still in flight while its user is
+// deleted and created again counts for the new account; give users an immutable id if that matters.
+func (a *Auth) roleAt(name, at string) string {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	u, ok := a.users[name]
-	return u.Role, ok
+	u := a.users[name]
+	a.mu.Unlock()
+	if u.CreatedAt == "" {
+		return u.Role // no such user (role ""), or an account from before creation times were recorded
+	}
+	created, err1 := time.Parse(time.RFC3339, u.CreatedAt)
+	then, err2 := time.Parse(time.RFC3339, at)
+	if err1 != nil || err2 != nil || created.After(then) {
+		return ""
+	}
+	return u.Role
 }
+
+// adminAt reports whether roleAt(name, at) is admin.
+func (a *Auth) adminAt(name, at string) bool { return a.roleAt(name, at) == "admin" }
 
 // Login checks the password and returns a new session token.
 func (a *Auth) Login(name, password string) (string, User, bool) {

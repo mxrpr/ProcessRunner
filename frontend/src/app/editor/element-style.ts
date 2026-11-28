@@ -30,6 +30,7 @@ export type StyleKey = keyof typeof STYLES;
 const STYLE_OF: Record<RunnerType, StyleKey> = {
   start: 'start',
   timer_start: 'start',
+  webhook_start: 'start',
   stop: 'stop',
   if: 'decision',
   else: 'decision',

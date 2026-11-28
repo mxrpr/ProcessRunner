@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -56,7 +57,8 @@ func checkImported(t *testing.T, s *Store, dataBB map[string]string) {
 	if got, err := s.ListProcesses(); err != nil || !reflect.DeepEqual(got, []Process{{ID: "bb", Name: "Alpha"}, {ID: "aa", Name: "Beta"}}) {
 		t.Errorf("processes = %+v (%v)", got, err)
 	}
-	if got, err := s.GetProcess("aa"); err != nil || got != (Process{ID: "aa", Name: "Beta", XML: "<a/>", SavedBy: "ann", CurrentVersion: 1}) {
+	got, err := s.GetProcess("aa")
+	if got.SavedAt = ""; err != nil || got != (Process{ID: "aa", Name: "Beta", XML: "<a/>", SavedBy: "ann", CurrentVersion: 1}) {
 		t.Errorf("process aa = %+v (%v)", got, err)
 	}
 	for id, want := range map[string]map[string]string{"aa": {"own": "a"}, "bb": dataBB} {
@@ -77,24 +79,27 @@ func checkImported(t *testing.T, s *Store, dataBB map[string]string) {
 	if r := runs[1]; len(r.Steps) != 3 || r.Steps[1].NodeID != "c1/start" || r.Steps[1].DurationMs != 60 {
 		t.Errorf("steps of run a = %+v", r.Steps)
 	}
-	index, err := s.RunIndex()
-	if err != nil || len(index) != 2 {
-		t.Fatalf("index = %+v (%v)", index, err)
+	last, err := s.LastRuns()
+	if err != nil || len(last) != 2 {
+		t.Fatalf("last runs = %+v (%v)", last, err)
 	}
-	for _, r := range index {
-		want := RunSummary{ID: "1700000001-b", ProcessID: "bb", Status: "failed", StartedAt: time.Date(2024, 5, 2, 11, 0, 0, 0, time.UTC)}
-		if r.ID == "1700000000-a" {
-			want = RunSummary{ID: "1700000000-a", ProcessID: "aa", Status: "ok", DurationMs: 105,
-				StartedAt: time.Date(2024, 5, 1, 8, 0, 0, 0, time.UTC)}
+	for pid, want := range map[string]RunSummary{
+		"aa": {ID: "1700000000-a", Status: "ok", StartedAt: time.Date(2024, 5, 1, 8, 0, 0, 0, time.UTC)},
+		"bb": {ID: "1700000001-b", Status: "failed", StartedAt: time.Date(2024, 5, 2, 11, 0, 0, 0, time.UTC)},
+	} {
+		r := last[pid]
+		if r == nil || !r.StartedAt.Equal(want.StartedAt) {
+			t.Fatalf("last run of %s = %+v, want start %v", pid, r, want.StartedAt)
 		}
-		if !r.StartedAt.Equal(want.StartedAt) {
-			t.Errorf("run %s started at %v, want %v", r.ID, r.StartedAt, want.StartedAt)
-		}
-		if r.StartedAt = want.StartedAt; r != want {
-			t.Errorf("summary = %+v, want %+v", r, want)
+		if r.StartedAt = want.StartedAt; *r != want {
+			t.Errorf("last run of %s = %+v, want %+v", pid, *r, want)
 		}
 	}
-	if got, err := s.LoadUsers(); err != nil || !reflect.DeepEqual(got, []User{{"ann", "h1", "admin"}, {"bob", "h2", "editor"}}) {
+	// The imported ids are older than any nanosecond id since 2001: all count before, none after it.
+	if got, err := s.RunStats(time.Unix(0, 0)); err != nil || got != (runStats{Total: 2, Today: 2, FailedToday: 1, AvgDurationMsToday: 52}) {
+		t.Errorf("run stats = %+v (%v)", got, err)
+	}
+	if got, err := s.LoadUsers(); err != nil || !reflect.DeepEqual(got, []User{{"ann", "h1", "admin", ""}, {"bob", "h2", "editor", ""}}) {
 		t.Errorf("users = %+v (%v)", got, err)
 	}
 	want := map[string]Secret{"k1": {"v1", "a.example:443"}, "k2": {"v2", "https://b.example"}}
@@ -378,7 +383,7 @@ func TestListRunsNewestFirst(t *testing.T) {
 	}
 }
 
-func TestRunIndexDuration(t *testing.T) {
+func TestRunDuration(t *testing.T) {
 	s := newStore(t, nil)
 	for _, r := range []*Run{
 		{ID: "1-a", ProcessID: "p1", Status: "ok", Steps: []Step{{NodeID: "c1", DurationMs: 100}, {NodeID: "c1/start", DurationMs: 60},
@@ -389,10 +394,89 @@ func TestRunIndexDuration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := s.RunIndex()
-	want := map[string]RunSummary{"1-a": {ID: "1-a", ProcessID: "p1", Status: "ok", DurationMs: 105},
-		"2-b": {ID: "2-b", ProcessID: "p2", Status: "failed", DurationMs: 7}}
-	if err != nil || len(got) != 2 || got[0] != want[got[0].ID] || got[1] != want[got[1].ID] {
-		t.Errorf("index = %+v, %v", got, err)
+	// Durations 105 (the call step holds its nested steps) and 7.
+	got, err := s.RunStats(time.Unix(0, 0))
+	if want := (runStats{Total: 2, Today: 2, FailedToday: 1, AvgDurationMsToday: 56}); err != nil || got != want {
+		t.Errorf("stats = %+v (%v), want %+v", got, err, want)
+	}
+}
+
+// TestRunStats checks the "today" boundary in a zone that is not UTC, on runs of two processes.
+func TestRunStats(t *testing.T) {
+	s := newStore(t, nil)
+	if got, err := s.RunStats(time.Now()); err != nil || got != (runStats{}) {
+		t.Errorf("no runs: %+v (%v)", got, err)
+	}
+	loc := time.FixedZone("x", 2*3600)
+	midnight := localMidnight(time.Date(2026, 11, 27, 1, 0, 0, 0, loc))
+	if want := time.Date(2026, 11, 26, 22, 0, 0, 0, time.UTC); !midnight.Equal(want) {
+		t.Fatalf("midnight = %v, want %v", midnight, want)
+	}
+	for _, r := range []struct {
+		ns, ms          int64
+		process, status string
+	}{
+		{midnight.UnixNano() - 1, 9999, "p1", "failed"}, // yesterday
+		{midnight.UnixNano(), 100, "p1", "ok"},
+		{midnight.Add(time.Hour).UnixNano(), 201, "p2", "failed"},
+	} {
+		run := &Run{ID: fmt.Sprintf("%d-a", r.ns), ProcessID: r.process, Status: r.status,
+			Steps: []Step{{NodeID: "x", DurationMs: r.ms}}}
+		if err := s.SaveRun(run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.RunStats(midnight)
+	if want := (runStats{Total: 3, Today: 2, FailedToday: 1, AvgDurationMsToday: 150}); err != nil || got != want {
+		t.Errorf("stats = %+v (%v), want %+v", got, err, want)
+	}
+}
+
+// BenchmarkStatsAndProcessList measures one dashboard poll (GET /api/stats and GET /api/processes, without
+// the /proc reads) on 20 processes with 20k runs over the last 50 hours.
+func BenchmarkStatsAndProcessList(b *testing.B) {
+	s, err := NewStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	var ids []string
+	for i := range 20 {
+		p, err := s.CreateProcess(fmt.Sprint("p", i), "<x/>", "ann")
+		if err != nil {
+			b.Fatal(err)
+		}
+		ids = append(ids, p.ID)
+	}
+	now := time.Now()
+	err = inTx(s.db, func(tx *sql.Tx) error { // one transaction: 20k synced commits would take minutes
+		for i := range 20000 {
+			at := now.Add(-time.Duration(i) * 9 * time.Second)
+			r := &Run{ID: fmt.Sprintf("%d-%08x", at.UnixNano(), i), ProcessID: ids[i%len(ids)], Status: "ok",
+				StartedAt: at, Steps: []Step{{NodeID: "start", DurationMs: 3}, {NodeID: "stop", DurationMs: 4}}}
+			row, err := runRow(r.ID, r)
+			if err == nil {
+				_, err = tx.Exec(`INSERT INTO runs`+runCols, row...)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		if _, err := s.RunStats(localMidnight(now)); err != nil {
+			b.Fatal(err)
+		}
+		for range 2 { // both endpoints list the processes
+			if _, err := s.ListProcesses(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if last, err := s.LastRuns(); err != nil || len(last) != len(ids) {
+			b.Fatalf("last runs: %d (%v)", len(last), err)
+		}
 	}
 }

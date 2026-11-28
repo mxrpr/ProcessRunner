@@ -59,7 +59,8 @@ the element it is used on: `runner:body` (old `send_mail`) clashed with `bpmn:Ex
 
 Security rules for new elements:
 
-- Anything that runs commands on the machine must stay admin-only, the way `run_bash_ps` is checked in `main.go`
-  (`reachesScript`), in the scheduler (the role of `savedBy`) and in the engine.
+- Anything that runs commands on the machine must stay admin-only, the way `run_bash_ps` is: `reachesScript`
+  finds it, `canRun` (`main.go`) is the one rule every trigger asks (manual run, scheduler, webhook), and the
+  engine lowers the rights per called process (`callee`) and has a backstop in `walk`.
 - Network credentials go in the secrets store.
 - Never put data values into shell command text; pass them as environment variables.

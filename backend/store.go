@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,11 +36,14 @@ type Process struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	XML  string `json:"xml"`
-	// SavedBy is the user who last saved the process (set by the API, not by the client); scheduled runs
-	// run as this user.
+	// SavedBy is the user who last saved the process (set by the API, not by the client); scheduled and
+	// webhook runs run as this user.
 	SavedBy string `json:"savedBy"`
 	// CurrentVersion is the number of the version that name, xml and savedBy are a copy of.
 	CurrentVersion int `json:"currentVersion"`
+	// SavedAt is when the current version was saved (RFC 3339, UTC); only GetProcess and WebhookProcess
+	// fill it, for Auth.roleAt.
+	SavedAt string `json:"-"`
 }
 
 // ProcessVersion is one saved state of a process; versions are only ever added, never changed.
@@ -157,6 +161,19 @@ CREATE TABLE settings_history(
 	old_value  TEXT NOT NULL, -- '' when the key was not set
 	new_value  TEXT NOT NULL  -- '' when the key was unset
 ) STRICT;
+`, `
+-- The webhook URL of a process. Only the SHA-256 (hex) of its token is stored: the token is shown once when
+-- it is created, and a copy of the database does not hold a URL that works.
+CREATE TABLE webhooks(
+	process_id TEXT PRIMARY KEY REFERENCES processes(id) ON DELETE CASCADE,
+	token_hash TEXT NOT NULL UNIQUE,
+	created_at TEXT NOT NULL, -- RFC 3339, UTC
+	created_by TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+`, `
+-- When the account was created (RFC 3339, UTC), see Auth.roleAt. '' for the users from before this step:
+-- they count as older than everything saved under their name.
+ALTER TABLE users ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
 `}
 
 func NewStore(dir string) (*Store, error) {
@@ -448,13 +465,18 @@ func changed(res sql.Result, err error) error {
 	return ErrNotFound
 }
 
+// savedAtCol reads Process.SavedAt for the processes row p: one lookup in the primary key of process_versions.
+const savedAtCol = `COALESCE((SELECT saved_at FROM process_versions v
+	WHERE v.process_id = p.id AND v.version = p.current_version), '')`
+
 func (s *Store) GetProcess(id string) (Process, error) {
 	if !idRe.MatchString(id) {
 		return Process{}, ErrNotFound
 	}
 	p := Process{ID: id}
-	err := s.db.QueryRow(`SELECT name, xml, saved_by, current_version FROM processes WHERE id = ? AND deleted_at IS NULL`, id).
-		Scan(&p.Name, &p.XML, &p.SavedBy, &p.CurrentVersion)
+	err := s.db.QueryRow(`SELECT p.name, p.xml, p.saved_by, p.current_version, `+savedAtCol+` FROM processes p
+		WHERE p.id = ? AND p.deleted_at IS NULL`, id).
+		Scan(&p.Name, &p.XML, &p.SavedBy, &p.CurrentVersion, &p.SavedAt)
 	if err != nil {
 		return Process{}, notFound(err)
 	}
@@ -479,8 +501,12 @@ func (s *Store) ListProcesses() ([]Process, error) {
 	return list, rows.Err()
 }
 
-// nowUTC is the time stored in saved_at and deleted_at.
+// nowUTC is the time stored in deleted_at and changed_at.
 func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
+
+// nowNano is the time stored in saved_at and created_at (of users and webhooks), which Auth.roleAt compares:
+// RFC 3339 with the nanoseconds, so that an account created in the second of a save is not taken for older.
+func nowNano() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z") }
 
 // insertProcess stores the new process p and its version 1.
 func insertProcess(tx *sql.Tx, p Process) error {
@@ -494,7 +520,7 @@ func insertProcess(tx *sql.Tx, p Process) error {
 
 func insertVersion(tx *sql.Tx, id string, v int, p Process, note string) error {
 	_, err := tx.Exec(`INSERT INTO process_versions(process_id, version, name, xml, saved_by, saved_at, note)
-		VALUES(?, ?, ?, ?, ?, ?, ?)`, id, v, p.Name, p.XML, p.SavedBy, nowUTC(), note)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`, id, v, p.Name, p.XML, p.SavedBy, nowNano(), note)
 	return err
 }
 
@@ -618,7 +644,7 @@ func NewRunID() string {
 // runCols follows INSERT INTO runs or INSERT OR REPLACE INTO runs; runRow returns its values.
 const runCols = `(id, process_id, status, started_at, duration_ms, run) VALUES(?, ?, ?, ?, ?, ?)`
 
-// runRow returns the row of r: the columns RunIndex reads, and the whole run as JSON.
+// runRow returns the row of r: the columns LastRuns and RunStats read, and the whole run as JSON.
 func runRow(id string, r *Run) ([]any, error) {
 	b, err := json.Marshal(r)
 	if err != nil {
@@ -687,37 +713,58 @@ func (s *Store) ListRuns(processID string) ([]*Run, error) {
 	return list, rows.Err()
 }
 
-// RunSummary is what the dashboard and the stats need of a run.
+// RunSummary is the last run of a process in the process list.
 type RunSummary struct {
-	ID         string    `json:"id"`
-	ProcessID  string    `json:"-"`
-	Status     string    `json:"status"`
-	StartedAt  time.Time `json:"startedAt"`
-	DurationMs int64     `json:"-"`
+	ID        string    `json:"id"`
+	Status    string    `json:"status"`
+	StartedAt time.Time `json:"startedAt"`
 }
 
-// RunIndex returns a summary of every run, in no particular order.
-// shortcut: reads the whole runs_summary index on every call (about 12 ms per 10k runs, and writes wait
-// that long); let SQL count per process and per day instead if the runs grow past ~100k.
-func (s *Store) RunIndex() ([]RunSummary, error) {
-	rows, err := s.db.Query(`SELECT id, process_id, status, started_at, duration_ms FROM runs`)
+// LastRuns returns the newest run of every live process that has one, by process id.
+// The subquery reads one entry of the runs_summary index per process, not the runs.
+func (s *Store) LastRuns() (map[string]*RunSummary, error) {
+	rows, err := s.db.Query(`SELECT p.id, r.id, r.status, r.started_at FROM processes p
+		JOIN runs r ON r.id = (SELECT id FROM runs WHERE process_id = p.id ORDER BY id DESC LIMIT 1)
+		WHERE p.deleted_at IS NULL`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	list := []RunSummary{}
+	last := map[string]*RunSummary{}
 	for rows.Next() {
-		var r RunSummary
-		var at string
-		if err := rows.Scan(&r.ID, &r.ProcessID, &r.Status, &at, &r.DurationMs); err != nil {
+		var pid, at string
+		r := &RunSummary{}
+		if err := rows.Scan(&pid, &r.ID, &r.Status, &at); err != nil {
 			return nil, err
 		}
 		if r.StartedAt, err = time.Parse(time.RFC3339Nano, at); err != nil {
 			return nil, fmt.Errorf("run %s: %w", r.ID, err)
 		}
-		list = append(list, r)
+		last[pid] = r
 	}
-	return list, rows.Err()
+	return last, rows.Err()
+}
+
+// RunStats counts all runs, and those started at or after since with their failures and average duration.
+// "Started" is the time in the run id (see NewRunID; the JSON import kept the ids, which had the same
+// format), so the count reads the primary key range of since, not every run; started_at does not sort.
+// The id is taken a few microseconds before Run.StartedAt is set, which only matters right at since.
+// Active is left 0: the active runs are in memory.
+// shortcut: reads the row of every run since `since` (about 3 ms per 10k runs); add a covering index on
+// (id, status, duration_ms) if a day gets far more runs than that.
+func (s *Store) RunStats(since time.Time) (runStats, error) {
+	var rs runStats
+	var ms int64
+	err := s.db.QueryRow(`SELECT (SELECT count(*) FROM runs), count(*), coalesce(sum(status = 'failed'), 0),
+		coalesce(sum(duration_ms), 0) FROM runs WHERE id >= ?`, strconv.FormatInt(since.UnixNano(), 10)).
+		Scan(&rs.Total, &rs.Today, &rs.FailedToday, &ms)
+	if err != nil {
+		return runStats{}, err
+	}
+	if rs.Today > 0 {
+		rs.AvgDurationMsToday = ms / int64(rs.Today)
+	}
+	return rs, nil
 }
 
 // processExists returns ErrNotFound when there is no live process id; q is the database or a transaction.
@@ -798,7 +845,7 @@ func (s *Store) MergeData(id string, kv map[string]string) error {
 }
 
 func (s *Store) LoadUsers() ([]User, error) {
-	rows, err := s.db.Query(`SELECT username, hash, role FROM users ORDER BY username`)
+	rows, err := s.db.Query(`SELECT username, hash, role, created_at FROM users ORDER BY username`)
 	if err != nil {
 		return nil, err
 	}
@@ -806,7 +853,7 @@ func (s *Store) LoadUsers() ([]User, error) {
 	var list []User
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.Username, &u.Hash, &u.Role); err != nil {
+		if err := rows.Scan(&u.Username, &u.Hash, &u.Role, &u.CreatedAt); err != nil {
 			return nil, err
 		}
 		list = append(list, u)
@@ -821,7 +868,9 @@ func (s *Store) SaveUsers(u []User) error {
 			return err
 		}
 		for _, u := range u {
-			if _, err := tx.Exec(`INSERT INTO users(username, hash, role) VALUES(?, ?, ?)`, u.Username, u.Hash, u.Role); err != nil {
+			_, err := tx.Exec(`INSERT INTO users(username, hash, role, created_at) VALUES(?, ?, ?, ?)`,
+				u.Username, u.Hash, u.Role, u.CreatedAt)
+			if err != nil {
 				return err
 			}
 		}

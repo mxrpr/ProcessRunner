@@ -19,9 +19,11 @@ export interface Process {
   id: string;
   name: string;
   xml: string;
-  /** The user who last saved it; scheduled runs run as this user. */
+  /** The user who last saved it; scheduled and webhook runs run as this user. */
   savedBy: string;
   currentVersion: number;
+  /** A webhook URL exists; the URL itself is only returned when it is created. */
+  hasWebhook: boolean;
 }
 /** One saved state of a process; xml only from GET .../versions/{v}. */
 export interface ProcessVersion {
@@ -183,6 +185,13 @@ export class Api {
       `/api/processes/${encodeURIComponent(id)}/versions/${version}`,
     );
   }
+  /** Creates the webhook URL, or replaces it (the old one stops working); the only time its path is returned. */
+  createWebhook(id: string) {
+    return this.http.post<{ path: string }>(`/api/processes/${encodeURIComponent(id)}/webhook`, {});
+  }
+  deleteWebhook(id: string) {
+    return this.http.delete(`/api/processes/${encodeURIComponent(id)}/webhook`);
+  }
   runProcess(id: string) {
     return this.http.post<Run>(`/api/processes/${encodeURIComponent(id)}/run`, {});
   }
@@ -220,6 +229,10 @@ export class Api {
   }
   createUser(username: string, password: string, role: Role) {
     return this.http.post('/api/users', { username, password, role });
+  }
+  /** Sets the role, the password or both; the server then logs that user out everywhere. */
+  updateUser(name: string, change: { role?: Role; password?: string }) {
+    return this.http.put(`/api/users/${encodeURIComponent(name)}`, change);
   }
   deleteUser(name: string) {
     return this.http.delete(`/api/users/${encodeURIComponent(name)}`);

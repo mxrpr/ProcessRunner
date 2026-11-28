@@ -229,7 +229,7 @@ export class IoPanel {
     return d.outputPrefixes ? [...(d.extraOutputs ? [''] : []), ...d.outputPrefixes] : [];
   });
 
-  /** The prefix of the next output (json:, header:, collect: or ''), picked in the add row. */
+  /** The prefix of the next output (json:, header:, query:, collect: or ''), picked in the add row. */
   protected prefix = linkedSignal(() => this.prefixes()[0] ?? '');
 
   protected addOutHint = computed(() => {
@@ -286,8 +286,8 @@ export class IoPanel {
     this.emit({ ...this.io(), in: [...this.io().in, { name, source: 'text', value: '' }] });
   }
 
-  /** Adds kv:<name> (bash, AI), json:<path> or header:<Name> (HTTP), or a callee key (call; one callee
-   * key may go to several caller keys). */
+  /** Adds kv:<name> (bash, AI), json:<path>, header:<Name> or query:<name> (HTTP, webhook), or a callee key
+   * (call; one callee key may go to several caller keys). */
   protected addOutput(field: HTMLInputElement) {
     const n = field.value.trim();
     if (!KEY_RE.test(n)) return this.error.set(badName(n));
@@ -307,6 +307,7 @@ const OUT_HINTS: Record<string, string> = {
   '': 'key in the called process',
   'json:': 'path, e.g. items.0.id',
   'header:': 'header name, e.g. ETag',
+  'query:': 'URL parameter, e.g. source',
   'collect:': 'callee key, collected into a JSON array',
 };
 

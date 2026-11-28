@@ -154,6 +154,15 @@ func TestHTTPNon2xxIsNotAnError(t *testing.T) {
 	}
 }
 
+func TestHTTPHeaderValueWithLineBreak(t *testing.T) {
+	api := newFakeHTTP(t, func(w http.ResponseWriter, r *http.Request) {})
+	s := newStore(t, map[string]string{"t": "a\nX-Evil: 1", "ok": "b:c"})
+	run, _ := mustRun(t, s, httpTask("", in("url", "text", api.URL), in("headers", "text", "X-Ok: ${ok}&#10;X-Trace: ${t}")))
+	if run.Status != "failed" || !strings.Contains(run.Error, "line 2 contains a line break") || api.count() != 0 {
+		t.Errorf("run = %s, requests = %d", runJSON(t, run), api.count())
+	}
+}
+
 func TestHTTPTimeoutAndNetworkError(t *testing.T) {
 	api := newFakeHTTP(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	s := newStore(t, nil)

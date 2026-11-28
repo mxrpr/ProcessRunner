@@ -6,6 +6,7 @@ describe('element styles', () => {
     const expected: Record<RunnerType, string> = {
       start: 'start',
       timer_start: 'start',
+      webhook_start: 'start',
       stop: 'stop',
       if: 'decision',
       else: 'decision',

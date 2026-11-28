@@ -187,30 +187,14 @@ func readServer() (serverStats, error) {
 	return s, err
 }
 
-// countRuns counts all runs and those started since local midnight of now.
-func countRuns(runs []RunSummary, active int, now time.Time) runStats {
+// localMidnight is the start of the day of now, in the zone of now.
+func localMidnight(now time.Time) time.Time {
 	y, m, d := now.Date()
-	midnight := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
-	rs := runStats{Total: len(runs), Active: active}
-	var ms int64
-	for _, r := range runs {
-		if r.StartedAt.Before(midnight) {
-			continue
-		}
-		rs.Today++
-		ms += r.DurationMs
-		if r.Status == "failed" {
-			rs.FailedToday++
-		}
-	}
-	if rs.Today > 0 {
-		rs.AvgDurationMsToday = ms / int64(rs.Today)
-	}
-	return rs
+	return time.Date(y, m, d, 0, 0, 0, 0, now.Location())
 }
 
 func (h *api) stats(w http.ResponseWriter, r *http.Request) {
-	runs, err := h.s.RunIndex()
+	runs, err := h.s.RunStats(localMidnight(time.Now()))
 	if err != nil {
 		internalError(w, err)
 		return
@@ -225,10 +209,11 @@ func (h *api) stats(w http.ResponseWriter, r *http.Request) {
 	if err := errors.Join(herr, serr); err != nil {
 		hostStatsOnce.Do(func() { slog.Warn("stats incomplete (fields left at 0)", "err", err) })
 	}
+	runs.Active = len(h.s.active.list())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host":      host,
 		"server":    server,
-		"runs":      countRuns(runs, len(h.s.active.list()), time.Now()),
+		"runs":      runs,
 		"processes": len(procs),
 	})
 }

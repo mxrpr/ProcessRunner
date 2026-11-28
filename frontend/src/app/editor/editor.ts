@@ -320,6 +320,12 @@ interface FlowSelection extends Target {
               }
             </ol>
           } @else if (hasParams(sel.def)) {
+            @if (sel.def.type === 'webhook_start') {
+              <p class="hint">
+                A POST to the process's webhook URL starts a run and fills these outputs. Create the
+                URL and turn it on in Process settings → Webhook.
+              </p>
+            }
             <app-io-panel
               [def]="sel.def"
               [io]="sel.io"
@@ -421,6 +427,44 @@ interface FlowSelection extends Target {
                   </label>
                 }
               }
+              @if (section.webhook) {
+                <p class="hint io-hint">
+                  @if (id() === 'new') {
+                    Save the process first to create its URL.
+                  } @else if (hasWebhook()) {
+                    This process has a URL. A new URL replaces it: the old one stops working.
+                  } @else {
+                    This process has no URL yet.
+                  }
+                </p>
+                @if (api.canEdit()) {
+                  <div class="row io-add">
+                    <button
+                      class="btn btn-secondary btn-sm"
+                      (click)="createWebhook()"
+                      [disabled]="busy() || id() === 'new'"
+                    >
+                      {{ hasWebhook() ? 'New URL' : 'Create URL' }}
+                    </button>
+                    @if (hasWebhook()) {
+                      <button
+                        class="btn btn-ghost btn-sm"
+                        (click)="removeWebhook()"
+                        [disabled]="busy()"
+                      >
+                        Remove URL
+                      </button>
+                    }
+                  </div>
+                }
+                @if (hookUrl(); as url) {
+                  <div class="row io-add">
+                    <input readonly aria-label="Webhook URL" [value]="url" />
+                    <button class="btn btn-secondary btn-sm" (click)="copyUrl(url)">Copy</button>
+                  </div>
+                  <p class="hint io-hint" role="status">Shown only once.</p>
+                }
+              }
             </details>
           }
         } @else if (commentSel()) {
@@ -480,6 +524,10 @@ export class Editor implements AfterViewInit, OnDestroy {
   private working: { name: string; xml: string } | null = null;
   /** Set by "Restore this version": the next save stores the note "restored from version N". */
   private restoredFrom = 0;
+  /** Whether the saved process has a webhook URL. */
+  hasWebhook = signal(false);
+  /** The webhook URL just created, until the page is left: the server cannot show it again. */
+  hookUrl = signal('');
 
   async ngAfterViewInit() {
     const runner: RunnerConfig = { allowScript: this.api.isAdmin() };
@@ -521,6 +569,7 @@ export class Editor implements AfterViewInit, OnDestroy {
         const p = await firstValueFrom(this.api.process(this.id()));
         this.savedId = p.id;
         this.name.set(p.name);
+        this.hasWebhook.set(p.hasWebhook);
         xml = p.xml;
       }
       await this.importDiagram(xml);
@@ -790,6 +839,45 @@ export class Editor implements AfterViewInit, OnDestroy {
     const callee = this.processes().find((p) => p.id === id)?.name;
     const name = callee && sel.def.type === 'for_each' ? 'for each: ' + callee : callee;
     this.modeling().updateProperties(sel.element, { 'runner:process': id, name });
+  }
+
+  /** Creates the webhook URL, or replaces it, and shows it. */
+  protected async createWebhook() {
+    this.error.set('');
+    this.busy.set(true);
+    try {
+      const { path } = await firstValueFrom(this.api.createWebhook(this.savedId));
+      this.hookUrl.set(location.origin + path);
+      this.hasWebhook.set(true);
+    } catch (e) {
+      this.error.set('Could not create the webhook URL: ' + errorText(e));
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  protected async removeWebhook() {
+    this.error.set('');
+    this.busy.set(true);
+    try {
+      await firstValueFrom(this.api.deleteWebhook(this.savedId));
+      this.hookUrl.set('');
+      this.hasWebhook.set(false);
+    } catch (e) {
+      this.error.set('Could not remove the webhook URL: ' + errorText(e));
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  protected async copyUrl(url: string) {
+    try {
+      // Not there on a plain-HTTP page that is not localhost.
+      await navigator.clipboard.writeText(url);
+      this.message.set('URL copied.');
+    } catch {
+      this.error.set('Could not copy: select the URL and copy it.');
+    }
   }
 
   /** Saves the diagram; creates the process on the first save. Returns the process id, or null on failure. */

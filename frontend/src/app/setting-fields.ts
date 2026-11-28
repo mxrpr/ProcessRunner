@@ -25,6 +25,8 @@ export interface SettingSection {
   anchors?: string[];
   /** Shown in the editor: what makes the process's own values count. */
   hint?: string;
+  /** The editor adds the webhook URL buttons to this section. */
+  webhook?: boolean;
   fields: SettingField[];
 }
 
@@ -93,6 +95,19 @@ export const PROCESS_SETTINGS: SettingSection[] = [
   {
     title: 'Timer (timer start event)',
     fields: [{ name: 'timerEnabled', label: 'Enable schedule', checkbox: 'off' }],
+  },
+  {
+    title: 'Webhook (webhook start event)',
+    hint: 'A POST to the URL starts the process, as the user who saved it. The URL is a password: anyone who has it can start runs.',
+    webhook: true,
+    fields: [
+      { name: 'webhookEnabled', label: 'Accept requests', options: ['false', 'true'] },
+      {
+        name: 'webhookSecret',
+        label: 'Signature secret (host "webhook"; checks X-Hub-Signature-256)',
+        secret: true,
+      },
+    ],
   },
 ];
 

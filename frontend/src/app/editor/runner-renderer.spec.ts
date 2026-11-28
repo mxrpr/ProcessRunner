@@ -149,6 +149,11 @@ describe('runnerRendererModule', () => {
     // Events and gateways: the circle and the diamond.
     const start = render(shape('bpmn:StartEvent')).querySelector('circle')!;
     expect(start.style.fill).toMatch(/-start"?\)$/);
+    // A webhook start: bpmn-js's message start (circle and envelope) in the start colours.
+    const message = svc('bpmnFactory').create('bpmn:MessageEventDefinition');
+    const hook = render(shape('bpmn:StartEvent', undefined, { eventDefinitions: [message] }));
+    expect(hook.querySelector('circle')!.style.fill).toMatch(/-start"?\)$/);
+    expect(hook.querySelector('path')!.style.stroke).toBe('rgb(47, 138, 87)');
     const stop = render(shape('bpmn:EndEvent')).querySelector('circle')!;
     expect(stop.style.fill).toMatch(/-stop"?\)$/);
     expect(stop.style.stroke).toBe('rgb(194, 65, 47)');

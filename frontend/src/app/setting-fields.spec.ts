@@ -45,9 +45,14 @@ describe('globalDefault', () => {
 });
 
 describe('setting sections', () => {
-  it('have the timer only per process and the server log only globally', () => {
+  it('have the timer and the webhook only per process and the server log only globally', () => {
     const names = (s: typeof PROCESS_SETTINGS) => s.flatMap((x) => x.fields.map((f) => f.name));
     expect(names(PROCESS_SETTINGS)).toContain('timerEnabled');
+    expect(names(PROCESS_SETTINGS)).toEqual(
+      expect.arrayContaining(['webhookEnabled', 'webhookSecret']),
+    );
+    expect(names(GLOBAL_SETTINGS)).not.toContain('webhookEnabled');
+    expect(names(GLOBAL_SETTINGS)).not.toContain('webhookSecret');
     expect(names(PROCESS_SETTINGS)).not.toContain('serverLogLevel');
     expect(names(GLOBAL_SETTINGS)).toContain('serverLogLevel');
     expect(names(GLOBAL_SETTINGS)).not.toContain('timerEnabled');

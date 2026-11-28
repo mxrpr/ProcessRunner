@@ -3,6 +3,8 @@
 [Back to README](../README.md)
 
 - [Server](#server)
+- [Authentication and sessions](#authentication-and-sessions)
+- [Security model](#security-model)
 - [Settings](#settings)
 - [Secrets](#secrets)
 - [Email: sending (SMTP)](#email-sending-smtp)
@@ -10,12 +12,13 @@
 - [AI](#ai)
 - [HTTP requests](#http-requests)
 - [Timers / schedules](#timers--schedules)
+- [Webhooks](#webhooks)
 - [Logging](#logging)
 
 Mail, AI and logging are configured in two places with the same fields: for all processes on the admin page
 [**Settings**](#settings), and per process in the editor's **Process settings**, which override them. To see the
 process settings, click the empty canvas so nothing is selected. Each section (SMTP, IMAP, AI, Process log,
-Timer) is a card that opens on click; an empty field shows the global value as `default: ...`.
+Timer, Webhook) is a card that opens on click; an empty field shows the global value as `default: ...`.
 Passwords and API keys are never typed into either. An admin stores them on the **Secrets** page, and
 the settings only pick a secret by name.
 
@@ -43,6 +46,9 @@ naming it, so remove them.
 The server speaks plain HTTP. Passwords and session cookies are not encrypted on the network, so put a TLS
 reverse proxy (nginx, Caddy, Traefik) in front of it when it is reachable from other machines.
 
+The API also refuses cross-origin and non-JSON requests, and a reverse proxy must pass `Host` on unchanged, see
+[Authentication and sessions](#authentication-and-sessions). The routes are in the [API reference](api.md).
+
 ### Data directory and backup
 
 - `DATA_DIR/runner.db` (SQLite, mode 0600) holds processes with all their versions, their data, runs, users,
@@ -51,9 +57,18 @@ reverse proxy (nginx, Caddy, Traefik) in front of it when it is reachable from o
 - `DATA_DIR/secret.key` (mode 0600) is the key of the secret values, unless `SECRET_KEY` is set, see
   [Secrets](#secrets).
 - `DATA_DIR/logs/` holds the process logs as plain files, see [Logging](#logging).
-- **Backup:** while the server runs, use `sqlite3 runner.db ".backup backup.db"` or
-  `sqlite3 runner.db "VACUUM INTO 'backup.db'"`. Do not copy `runner.db` itself while the server runs: a copy
-  taken during a write can be broken or miss the newest changes. Copy `logs/` as it is.
+- **Backup:** `scripts/backup.sh <backup dir> [days to keep]` copies `runner.db` while the server runs
+  (SQLite online backup, so the copy is consistent), checks the copy with `PRAGMA integrity_check`, packs
+  `logs/`, and deletes backups older than 14 days (or the given number). It needs `python3` and reads
+  `DATA_DIR` (default `backend/data`). Run it from cron, for example
+  `0 3 * * * cd /path/to/bpmn-runner && scripts/backup.sh /backups/runner`. With the `sqlite3` tool,
+  `sqlite3 runner.db ".backup backup.db"` does the same for the database. Do not copy `runner.db` itself while
+  the server runs: a copy taken during a write can be broken or miss the newest changes.
+- **Restore:** stop the server (`./stop.sh`), move `runner.db`, `runner.db-wal` and `runner.db-shm` aside (an
+  old `-wal` file next to a restored database would be applied to it), copy the backup to `DATA_DIR/runner.db`
+  with mode 0600, put back the `secret.key` that belongs to it (or set the same `SECRET_KEY`), unpack the logs
+  if wanted (`tar -xzf logs-<time>.tar.gz -C DATA_DIR`), and start the server. A backup made by a newer server
+  version needs that version: an older one refuses a database with a newer schema.
 - **Back up `secret.key` too, and keep it apart from the database backup.** A backup of `runner.db` alone no
   longer reveals the secret values, and cannot restore them either: without the key they are lost and must be
   entered again.
@@ -63,6 +78,101 @@ reverse proxy (nginx, Caddy, Traefik) in front of it when it is reachable from o
   They are not read again, so delete them once you have checked the result. A file that cannot be read stops
   the start with an error naming it, and nothing is imported. An older server version does not read
   `runner.db`.
+
+## Authentication and sessions
+
+- **Login:** `POST /api/login` with a user name and password. The server answers with the cookie `session`: a
+  random token (256 bits), `HttpOnly`, `SameSite=Strict`, path `/`, valid for 12 hours from the login (it is
+  not extended while you work). Log in again after that.
+- **Not `Secure`:** the server speaks plain HTTP, so it never sets `Secure`. Behind a TLS proxy add it there, for
+  example nginx 1.19.3 or newer: `proxy_cookie_flags session secure;`. The cookie works over HTTPS without it,
+  but a browser would also send it over plain HTTP to the same host.
+- **Logout:** `POST /api/logout` ends that session on the server and clears the cookie.
+- **Sessions live in memory:** a server restart logs everyone out.
+- **Sessions end at once** for a user who is deleted, and for a user whose role or password is changed
+  (`PUT /api/users/{name}`), on every browser. A deleted user's cookie is refused even before that. The role
+  is read from the user list on every request, so a demotion applies at once.
+- **Passwords:** 8 to 72 bytes (bcrypt reads at most 72), stored as bcrypt hashes. A login for an unknown user
+  costs as much time as one with a wrong password. Wrong logins are logged at warn with the remote address.
+- **User names:** 1 to 64 characters of `A-Z a-z 0-9 _ . -`.
+- **No login rate limit:** the server does not slow down or lock out repeated wrong passwords. Use long
+  passwords, and when the server is reachable from the internet limit `/api/login` in the proxy (nginx
+  `limit_req`, or a fail2ban rule on the `login failed` lines of the server log).
+- **First admin:** when there are no users, the first start creates `admin` with a random password and prints
+  `Created user "admin" with password ... (shown only once)` to stdout. With `./start.sh` that goes to
+  `backend/data/server.log`, and `start.sh` shows the line when its start created it; in Docker use
+  `docker logs <container> 2>&1 | grep 'Created user'`. Log in, then add your own users on the Users page. The
+  password cannot be shown again: change it with the Users page.
+- **Last admin:** the last admin cannot be deleted or given another role (409). You cannot delete your own account.
+- **Cross-origin requests:** a `POST`, `PUT` or `DELETE` that a browser sends from another origin gets 403, as
+  `SameSite=Strict` still sends the cookie from another port or a sibling subdomain. The server reads
+  `Sec-Fetch-Site`, or when the browser sends none compares `Origin` with `Host`. Requests without `Origin`
+  (curl, scripts) pass, but still need the cookie. Webhook URLs are exempt: their token is the credential.
+  A request body must be `Content-Type: application/json` (415), which a cross-origin HTML form cannot send.
+- **Reverse proxy:** it must pass the `Host` header on unchanged (nginx: `proxy_set_header Host $host;`) or set
+  it to the public host the browser uses, else a browser that sends no `Sec-Fetch-Site` gets 403 on every
+  change. It should also pass `Sec-Fetch-Site` and `Origin` on (nginx does by default).
+
+## Security model
+
+**Roles.**
+
+| Role | May |
+|---|---|
+| `viewer` | read: processes, versions, data, runs, logs, stats |
+| `editor` | also create, edit, delete and run processes without a script step; edit their data; create and remove webhook URLs; list secret names and hosts; read the settings |
+| `admin` | also save, run and give a webhook URL to processes with `run_bash_ps` (also reached through `call_process` or `for_each`); edit the data of such a process; manage users, secrets and settings; undelete processes |
+
+The full route-by-route list is in the [API reference](api.md#routes).
+
+**Scripts are not sandboxed.** A `run_bash_ps` step runs as the OS user of the server, with that user's files,
+network and environment (only `SECRET_KEY` and `SMTP_PASS` are taken out). It can read `DATA_DIR`, including
+`runner.db` and `secret.key`. That is why only admins may write them: treat an admin as a user of the machine.
+Run the server as an unprivileged user, or in Docker (see the README).
+
+**Whose rights a run has.**
+
+- A run started by hand has the rights of the logged-in user.
+- A timer run and a webhook run have the **current** role of the user who last saved the process
+  (`savedBy`), read at each run; a webhook also needs the same of the user who created the URL. If that user
+  is gone, is a viewer, or is not an admin while the process reaches a script, the run does not start. See
+  [Timers](#timers--schedules) and [Webhooks](#webhooks).
+- Admin rights do not pass through a called process that a non-admin saved last: the step that calls it
+  fails if it reaches a script, so an editor cannot point a call at an admin's script process.
+- Only admins may change the data of a process that reaches a script, because data reaches scripts. The same holds for a
+  process that no longer parses.
+- A user name that is deleted and created again is a new account (the server compares the creation time of the
+  account with the time of the save or of the URL). It does not get the old account's timers and URLs: they
+  stay off until someone saves the process, or creates the URL, again.
+
+**Data is untrusted input for scripts.** Process data, webhook values (body, headers, URL parameters, JSON
+values), mail from `receive_mail`, `http_request` responses and AI replies can all be written by someone else.
+A script gets them only as environment variables `RUNNER_<NAME>`, never inside the script text, so they cannot
+add commands by themselves. Write scripts that keep it that way:
+
+```sh
+# good: quoted
+echo "ticket: $RUNNER_TITLE"
+curl -s -- "https://example.com/items/$RUNNER_ID"
+# bad: the value becomes code
+eval "$RUNNER_TITLE"
+bash -c "$RUNNER_TITLE"
+```
+
+Always quote `"$RUNNER_X"`, never `eval` or `source` a value, never pass one to `sh -c`, and check it before
+you use it as a file name or as an option (a value that starts with `-`).
+
+**Outgoing requests have no address filter.** `http_request`, the AI base URL and the SMTP and IMAP hosts can
+reach any address the server can: `localhost`, the cloud metadata address and your internal network.
+Editors can set these in a process, so anyone who is an editor can probe those services and send them requests. There
+is no allow list today. Limit who is an editor, and run the server where that reach is acceptable (a network
+segment or firewall rules for outgoing traffic).
+
+**Secrets are bound to hosts.** An editor cannot send a secret anywhere but the host it was stored with, see
+[Secrets](#secrets). Values are replaced by `[secret]` in run logs, errors and data, but a script runs as the
+server user and could read the key file, as noted there.
+
+**Webhook URLs are passwords.** See [Webhooks](#webhooks).
 
 ## Settings
 
@@ -90,6 +200,7 @@ Admin only. Open **Secrets** in the sidebar and add an entry with these fields:
   - SMTP and IMAP: `host:port`, for example `smtp.gmail.com:587` or `imap.gmail.com:993`.
   - AI: the exact base URL, for example `https://api.anthropic.com`.
   - HTTP requests: `scheme://host[:port]` of the request URL, see [HTTP requests](#http-requests).
+  - Webhook signatures: the word `webhook`, see [Webhooks](#webhooks).
 
   The engine refuses to send the secret anywhere else. Editors can change process settings, so this binding
   keeps them from sending an admin's password to their own server.
@@ -230,12 +341,98 @@ down.
 **Permissions:** every save records the user who saved the process (`savedBy`, shown in `GET
 /api/processes/{id}`). A scheduled run runs with that user's **current** role, read when it fires:
 
-- if the user no longer exists, or is a viewer, the run is skipped;
+- if the user no longer exists, or is a viewer, the run is skipped. A user who was deleted and created again
+  under the same name is a new account and does not count: the timer stays off until someone saves the process again;
 - if the user is not an admin and the process reaches a `run_bash_ps` step (also through `call_process` or
   `for_each`), the run is skipped;
-- it never runs as admin on behalf of someone else. An admin who re-saves the process makes it run as that admin.
+- it never runs as admin on behalf of someone else. An admin who re-saves the process makes it run as that admin;
+- a process it calls keeps the admin rights only if that process was also last saved by an admin, see
+  [Roles](../README.md#roles).
 
 Skipped runs are logged at warn in the server log, with the reason.
+
+## Webhooks
+
+Another system starts a process with an HTTP `POST` when the process's start element is a **Webhook start** (a
+`bpmn:StartEvent` with a `bpmn:messageEventDefinition`, drawn with an envelope). A process still has exactly one
+start element, and **Run** starts a webhook process by hand as before (the webhook outputs are then not written).
+
+**Outputs:** select the webhook start and map what the process needs in its **Outputs** card:
+
+| Output | Value |
+|---|---|
+| `body` | the request body as text (the first 64 KiB) |
+| `json:<path>` | a value of a JSON body, e.g. `json:ticket.title` or `json:items.0.id` (path as for `http_request`) |
+| `header:<Name>` | a request header, e.g. `header:X-GitHub-Event` |
+| `query:<name>` | a URL parameter, e.g. `query:source` for `...?source=shop` |
+| `method` | `POST` |
+
+An output that the request does not have is not written: the data key keeps the value it had.
+
+**Switching it on:**
+
+1. **Process settings → Webhook → Accept requests** = `true` (`webhookEnabled`, `false` by default, so a new or
+   imported webhook process does not start by itself), and save.
+2. In the same card, **Create URL**. The URL is shown once, with a **Copy** button: the server keeps only a hash of
+   it. **New URL** replaces it (the old one stops working at once), **Remove URL** deletes it. Editors can do
+   this; for a process that reaches a `run_bash_ps` step only admins.
+3. Send a request:
+
+   ```sh
+   curl -X POST -H 'Content-Type: application/json' \
+     -d '{"title":"Printer on fire","priority":"high"}' http://127.0.0.1:8080/api/hooks/<token>
+   ```
+
+   The answer is `202 {"runId": "..."}` at once; the run goes on in the background and shows under Running
+   processes and in the runs, with `startedBy` = `webhook:<username>`. The body may be anything, up to 1 MiB.
+   The other answers are listed in the README, [Webhook API](../README.md#webhook-api).
+
+**Signed requests (GitHub):** with **Signature secret** (`webhookSecret`) set, a request is only accepted with
+the header `X-Hub-Signature-256: sha256=<HMAC-SHA256 of the body, hex>`, else it gets 401.
+
+1. As admin, add a secret on the **Secrets** page: any name, **Host** `webhook`, and a long random **Value**
+   (`openssl rand -hex 32`). Only a secret with the host `webhook` can be picked here: it is compared, never
+   sent, and other secrets (a mail password) must not be testable through a webhook.
+2. Pick it as **Signature secret** in the process settings, and save.
+3. In GitHub: repository **Settings → Webhooks → Add webhook**; **Payload URL** = the webhook URL (through your
+   TLS proxy), **Content type** `application/json`, **Secret** = the same value. Map for example
+   `header:X-GitHub-Event` and `json:repository.full_name`.
+
+To try a signature by hand:
+
+```sh
+body='{"title":"signed"}'
+sig=$(printf %s "$body" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/^.* //')
+curl -X POST -H "X-Hub-Signature-256: sha256=$sig" -d "$body" http://127.0.0.1:8080/api/hooks/<token>
+```
+
+**Permissions:** as for a scheduled run, a webhook run runs with the **current** role of the user who last saved
+the process (`savedBy`). If that user no longer exists or is a viewer, or is not an admin while the process
+reaches a `run_bash_ps` step, the request gets 403 and the server log has the reason. The same holds for the
+user who created the URL. A user name that was deleted and created again is a new account: the URLs the old
+account created, and those of processes it saved last, answer 403 until an admin or editor saves the process
+or clicks **New URL** again.
+
+**Limits:** at most 4 webhook runs of one process at a time; a request beyond that gets 429 and is not queued,
+so the sender has to send it again. A run is stopped after 1 hour or when the server shuts down. Runs that
+overlap work on the same process data: each sees its own request's values, but the stored data ends up with
+the last value written per key.
+
+**Security:**
+
+- The URL is a password: anyone who has it can start the process, with the rights of the user who last saved
+  it. It is shown once; when it may have leaked, click **New URL**. The user who created the URL must also be
+  allowed to run the process at each call: a URL an editor created gets 403 once the process, or one it calls,
+  reaches a `run_bash_ps` step, until an admin clicks **New URL**.
+- Use a signature secret whenever the sender can sign.
+- The server speaks plain HTTP: put it behind a TLS proxy when the URL is used from other machines, see
+  [Server](#server).
+- The values of a request are untrusted. Scripts get data only as environment variables `RUNNER_<NAME>`, never
+  in the script text, so a request cannot add shell commands (do not `eval` them in your script). A process
+  that puts them into an `http_request` URL or body, a mail or an AI prompt passes them on as they are. In the
+  `headers` text each line is filled in on its own, and a value with a line break fails the step, so a value
+  cannot add a header.
+- The server log has every webhook call with the process and the status, never the token or the body.
 
 ## Logging
 
