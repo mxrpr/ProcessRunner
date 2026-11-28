@@ -8,7 +8,7 @@ RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npx ng build
 
-FROM golang:1.25-alpine AS server
+FROM golang:1.27-alpine AS server
 WORKDIR /src/backend
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
 COPY backend/go.mod backend/go.sum ./

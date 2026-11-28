@@ -8,7 +8,7 @@ fail=0
 
 if [[ $what == all || $what == backend ]]; then
   echo "== backend"
-  (cd backend && GOTOOLCHAIN=local go vet ./... && GOTOOLCHAIN=local go test -count=1 -race ./...) || fail=1
+  (cd backend && go vet ./... && go test -count=1 -race ./...) || fail=1
 fi
 
 if [[ $what == all || $what == frontend ]]; then

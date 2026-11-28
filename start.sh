@@ -12,7 +12,7 @@ if [[ -f $PID ]] && kill -0 "$(cat "$PID")" 2>/dev/null; then
 fi
 
 [[ -d frontend/dist/frontend/browser ]] || (cd frontend && npx ng build)
-(cd backend && GOTOOLCHAIN=local go build -o bpmn-runner .)
+(cd backend && go build -o bpmn-runner .)
 
 start_line=$(( $(wc -l <"$LOG" 2>/dev/null || echo 0) + 1 ))
 cd backend

@@ -1,6 +1,8 @@
 module bpmn-runner
 
-go 1.25.5
+go 1.27.0
+
+toolchain go1.27.4
 
 require (
 	github.com/anthropics/anthropic-sdk-go/v2 v2.15.0

@@ -4,3 +4,4 @@ dist/
 .angular/
 backend/bpmn-runner
 __pycache__/
+.full-review/
