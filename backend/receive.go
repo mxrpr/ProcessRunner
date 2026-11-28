@@ -107,7 +107,7 @@ func receiveMail(ctx context.Context, log *slog.Logger, c imapConfig, from, subj
 // fetchUnseen logs in, takes the oldest unseen INBOX mail whose From and Subject contain from and
 // subject (when set), marks it \Seen and returns it; nil when none matches.
 func fetchUnseen(ctx context.Context, c imapConfig, from, subject string) (*mailMsg, error) {
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(c.host, c.port))
+	conn, err := outboundDial(ctx, "tcp", net.JoinHostPort(c.host, c.port))
 	if err != nil {
 		return nil, fmt.Errorf("imap connect: %w", err)
 	}

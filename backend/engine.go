@@ -134,7 +134,7 @@ func executeStart(ctx context.Context, s *Store, g *Graph, p Process, id, starte
 		Version: p.CurrentVersion, Steps: []Step{}}
 	s.active.add(ActiveRun{ID: run.ID, ProcessID: p.ID, ProcessName: p.Name, StartedBy: startedBy, StartedAt: run.StartedAt})
 	defer s.active.remove(run.ID)
-	r := &runner{ctx: ctx, s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin, adminAt: adminAt, start: start}
+	r := &runner{ctx: withOutbound(ctx, s), s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin, adminAt: adminAt, start: start}
 	ps, err := r.settings(g)
 	r.log = processLogger(s, p.ID, run.ID, ps) // without settings (err): the default log, and the run fails
 	slog.Info("run started", "run", run.ID, "process", p.ID, "startedBy", startedBy)

@@ -163,6 +163,37 @@ func TestHTTPHeaderValueWithLineBreak(t *testing.T) {
 	}
 }
 
+// The finding Q-M4: a headers value from data (say a webhook body) is exactly one header line.
+func TestHTTPHeadersFromData(t *testing.T) {
+	api := newFakeHTTP(t, func(w http.ResponseWriter, r *http.Request) {})
+	s := newStore(t, map[string]string{"one": " X-Token: abc ", "two": "X-A: 1\nX-Evil: 1", "cr": "X-A: 1\rX-Evil: 1",
+		"crlf": "X-A: 1\r\nX-Evil: 1", "blank": " ", "word": "abc", "ref": "${one}"})
+	send := func(source, value string) *Run {
+		run, _ := mustRun(t, s, httpTask("", in("url", "text", api.URL), in("headers", source, value)))
+		return run
+	}
+	if run := send("data", "one"); run.Status != "ok" || api.count() != 1 || api.reqs[0].Header.Get("X-Token") != "abc" {
+		t.Fatalf("one line: run = %s, requests = %d", runJSON(t, run), api.count())
+	}
+	for key, want := range map[string]string{
+		"two": "must be exactly one Name: value line", "cr": "must be exactly one Name: value line",
+		"crlf": "must be exactly one Name: value line", "blank": "must be exactly one Name: value line",
+		"word": `header line "abc" must be Name: value`, "none": "has no data value none",
+	} {
+		if run := send("data", key); run.Status != "failed" || !strings.Contains(run.Error, want) {
+			t.Errorf("%s: run = %s, want %q", key, runJSON(t, run), want)
+		}
+	}
+	// A text is expanded once: a ${key} that comes out of a data value stays as it is.
+	if run := send("text", "X-Ref: ${ref}&#10;X-Two: ${word}"); run.Status != "ok" {
+		t.Fatalf("text: run = %s", runJSON(t, run))
+	}
+	if api.count() != 2 || api.reqs[1].Header.Get("X-Ref") != "${one}" || api.reqs[1].Header.Get("X-Two") != "abc" ||
+		api.reqs[1].Header.Get("X-Evil") != "" {
+		t.Errorf("requests = %d, headers = %v", api.count(), api.reqs[len(api.reqs)-1].Header)
+	}
+}
+
 func TestHTTPTimeoutAndNetworkError(t *testing.T) {
 	api := newFakeHTTP(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	s := newStore(t, nil)

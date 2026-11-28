@@ -42,12 +42,13 @@ var settingGroups = []settingGroup{
 var logSettings = []string{"logEnabled", "logLevel"}
 
 // globalSettings are the keys of the settings table: the process settings that have a global default,
-// and serverLogLevel.
+// and the global-only serverLogLevel and outboundAllow (outbound.go). A process cannot set outboundAllow:
+// resolveSettings does not pass it on, and outboundDial reads the global settings.
 var globalSettings = []string{
 	"smtpHost", "smtpPort", "smtpUser", "smtpSecret", "smtpFrom", "smtpTLS",
 	"imapHost", "imapPort", "imapUser", "imapSecret", "imapTLS",
 	"aiProvider", "aiModel", "aiBaseURL", "aiSecret", "aiFallback",
-	"logEnabled", "logLevel", "serverLogLevel",
+	"logEnabled", "logLevel", "serverLogLevel", "outboundAllow",
 }
 
 // serverLevel is the level of the server log; the setting serverLogLevel changes it while the server runs.
@@ -83,9 +84,13 @@ func checkGlobalSettings(m map[string]string) error {
 		if !slices.Contains(globalSettings, k) {
 			return fmt.Errorf("unknown setting %q", k[:min(len(k), 64)])
 		}
-		if len(v) > maxSettingLen || strings.IndexFunc(v, unicode.IsControl) >= 0 {
+		// outboundAllow may hold one entry per line; parseAllow refuses every other control character.
+		if len(v) > maxSettingLen || (k != "outboundAllow" && strings.IndexFunc(v, unicode.IsControl) >= 0) {
 			return fmt.Errorf("%s must be at most %d bytes without control characters", k, maxSettingLen)
 		}
+	}
+	if _, err := parseAllow(m["outboundAllow"]); err != nil {
+		return fmt.Errorf("outboundAllow: %w", err)
 	}
 	return checkSettings(m)
 }
@@ -285,7 +290,7 @@ func (h *api) putSettings(w http.ResponseWriter, r *http.Request) {
 			names = append(names, m[k])
 		}
 	}
-	if !h.secretsExist(w, names) {
+	if !h.secretsExist(w, names, "") {
 		return
 	}
 	putSettingsMu.Lock()

@@ -44,7 +44,7 @@ A failed request answers with a status and a JSON body:
 | 409 | the user name exists already, or the change would delete or demote the last admin |
 | 413 | body over the limit |
 | 415 | `Content-Type` is not `application/json` |
-| 429 | webhook only: 4 runs of that process are already in progress |
+| 429 | login: too many failed logins for the user name or from the client address (10 per 15 minutes), with `Retry-After` in seconds; webhook: 4 runs of that process are already in progress |
 | 503 | webhook only: the server is shutting down |
 | 500 | `internal server error`; the cause is in the server log |
 
@@ -58,7 +58,7 @@ Roles: `viewer` < `editor` < `admin`; a route needs at least the role shown. "an
 
 | Method and path | Role | Request body | Success |
 |---|---|---|---|
-| `POST /api/login` | any | `{username, password}` | 200 `{username, role}` and the `session` cookie |
+| `POST /api/login` | any | `{username, password}` | 200 `{username, role}` and the `session` cookie; 401 for a wrong login, 429 after too many, see [Authentication and sessions](configuration.md#authentication-and-sessions) |
 | `POST /api/logout` | any | none | 204, the cookie is cleared |
 | `POST /api/hooks/{token}` | any | any, up to 1 MiB; header `X-Hub-Signature-256` when the process has a signature secret | 202 `{runId}`, the run goes on in the background |
 | `GET /api/me` | viewer | none | 200 `{username, role}` |
@@ -89,7 +89,7 @@ Roles: `viewer` < `editor` < `admin`; a route needs at least the role shown. "an
 | `PUT /api/secrets/{name}` | admin | `{value, host}` | 200 `{name, host}` |
 | `DELETE /api/secrets/{name}` | admin | none | 204 |
 | `GET /api/settings` | editor | none | 200 `{setting: value}` |
-| `PUT /api/settings` | admin | `{setting: value}`, replaces all | 200 the settings as stored |
+| `PUT /api/settings` | admin | `{setting: value}`, replaces all | 200 the settings as stored; 400 for an unknown setting, a bad value (also a bad `outboundAllow` entry) or a secret that does not exist |
 | `GET /api/settings/history` | admin | none | 200 `[{changedAt, changedBy, key, oldValue, newValue}]`, newest 200 |
 
 Notes:

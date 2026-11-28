@@ -18,10 +18,16 @@ import { firstValueFrom } from 'rxjs';
 // rejects. Undeclared namespaced attributes live in $attrs, where the conversion on load reads them.
 import runnerModdle from '../../assets/runner-moddle.json';
 import { Api, errorText, ProcessSummary, ProcessVersion, SecretInfo, Settings } from '../api';
-import { relativeTime } from '../format';
-import { globalDefault, PROCESS_SETTINGS, SettingField, SettingSection } from '../setting-fields';
+import {
+  globalDefault,
+  PROCESS_SETTINGS,
+  secretChoices,
+  SettingField,
+  SettingSection,
+} from '../setting-fields';
 import { STYLES } from './element-style';
 import { gridLinesModule } from './grid-lines';
+import { HistoryPanel } from './history-panel';
 import { IoPanel } from './io-panel';
 import { ProcessData } from './process-data';
 import { ProcessLog } from './process-log';
@@ -36,6 +42,7 @@ import {
   timerDefinition,
 } from './runner-types';
 import { Branch, branches, conditionProps, switchOf } from './switch-flow';
+import { WebhookPanel } from './webhook-panel';
 
 const LABELS: Record<string, string> = {
   shell: 'Shell',
@@ -93,7 +100,7 @@ interface FlowSelection extends Target {
 
 @Component({
   selector: 'app-editor',
-  imports: [FormsModule, RouterLink, ProcessData, ProcessLog, IoPanel],
+  imports: [FormsModule, RouterLink, ProcessData, ProcessLog, IoPanel, HistoryPanel, WebhookPanel],
   template: `
     <div class="toolbar">
       <input
@@ -173,37 +180,23 @@ interface FlowSelection extends Target {
             Log
           </button>
           @if (id() !== 'new') {
-            <button role="tab" [attr.aria-selected]="tab() === 'history'" (click)="showHistory()">
+            <button
+              role="tab"
+              [attr.aria-selected]="tab() === 'history'"
+              (click)="tab.set('history')"
+            >
               History
             </button>
           }
         </div>
         @if (tab() === 'history') {
-          <ul class="version-list">
-            @for (v of versions(); track v.version) {
-              <li>
-                <button
-                  class="version"
-                  [class.viewing]="viewing()?.version === v.version"
-                  [disabled]="busy() || !loaded()"
-                  (click)="view(v)"
-                >
-                  <span>
-                    <strong>Version {{ v.version }}</strong>
-                    @if ($first) {
-                      <span class="badge">current</span>
-                    }
-                  </span>
-                  <span class="muted">{{ v.savedBy }} · {{ ago(v.savedAt) }}</span>
-                  @if (v.note) {
-                    <span>{{ v.note }}</span>
-                  }
-                </button>
-              </li>
-            } @empty {
-              <li class="empty">No versions loaded.</li>
-            }
-          </ul>
+          <app-history-panel
+            [processId]="id()"
+            [viewing]="viewing()?.version"
+            [disabled]="busy() || !loaded()"
+            (open)="view($event)"
+            (failed)="error.set($event)"
+          />
         } @else if (tab() === 'data' || tab() === 'log') {
           @if (id() === 'new') {
             <p class="empty">Save the process first.</p>
@@ -398,6 +391,7 @@ interface FlowSelection extends Target {
                         }
                       </select>
                     } @else if (f.secret) {
+                      @let choices = secretChoices(f, secrets());
                       <select (change)="update(ps, f.name, $event)" [disabled]="!api.canEdit()">
                         <option value="" [selected]="!value(ps, f.name)">
                           @if (globalOf(ps, section, f); as name) {
@@ -406,15 +400,20 @@ interface FlowSelection extends Target {
                             (none)
                           }
                         </option>
-                        @if (unknownSecret(ps, f.name); as name) {
+                        @if (unknownSecret(ps, f.name, choices); as name) {
                           <option [value]="name" selected>{{ name }}</option>
                         }
-                        @for (s of secrets(); track s.name) {
+                        @for (s of choices; track s.name) {
                           <option [value]="s.name" [selected]="s.name === value(ps, f.name)">
                             {{ s.name }} ({{ s.host }})
                           </option>
                         }
                       </select>
+                      @if (f.secretHost && !choices.length && api.canEdit()) {
+                        <span class="hint">
+                          Add a secret with host {{ f.secretHost }} on the Secrets page.
+                        </span>
+                      }
                     } @else {
                       <input
                         [type]="f.number ? 'number' : 'text'"
@@ -428,42 +427,14 @@ interface FlowSelection extends Target {
                 }
               }
               @if (section.webhook) {
-                <p class="hint io-hint">
-                  @if (id() === 'new') {
-                    Save the process first to create its URL.
-                  } @else if (hasWebhook()) {
-                    This process has a URL. A new URL replaces it: the old one stops working.
-                  } @else {
-                    This process has no URL yet.
-                  }
-                </p>
-                @if (api.canEdit()) {
-                  <div class="row io-add">
-                    <button
-                      class="btn btn-secondary btn-sm"
-                      (click)="createWebhook()"
-                      [disabled]="busy() || id() === 'new'"
-                    >
-                      {{ hasWebhook() ? 'New URL' : 'Create URL' }}
-                    </button>
-                    @if (hasWebhook()) {
-                      <button
-                        class="btn btn-ghost btn-sm"
-                        (click)="removeWebhook()"
-                        [disabled]="busy()"
-                      >
-                        Remove URL
-                      </button>
-                    }
-                  </div>
-                }
-                @if (hookUrl(); as url) {
-                  <div class="row io-add">
-                    <input readonly aria-label="Webhook URL" [value]="url" />
-                    <button class="btn btn-secondary btn-sm" (click)="copyUrl(url)">Copy</button>
-                  </div>
-                  <p class="hint io-hint" role="status">Shown only once.</p>
-                }
+                <app-webhook-panel
+                  [processId]="id()"
+                  [(hasWebhook)]="hasWebhook"
+                  [(url)]="hookUrl"
+                  [(busy)]="busy"
+                  (failed)="error.set($event)"
+                  (notice)="message.set($event)"
+                />
               }
             </details>
           }
@@ -485,12 +456,14 @@ export class Editor implements AfterViewInit, OnDestroy {
   /** Route param; "new" means not saved yet. */
   readonly id = input.required<string>();
   private canvas = viewChild.required<ElementRef<HTMLElement>>('canvas');
+  private history = viewChild(HistoryPanel);
   private modeler?: Modeler;
   private savedId = '';
 
   protected placeholders = PLACEHOLDERS;
   protected transformOps = Object.keys(TRANSFORM_ARGS);
   protected hasParams = hasParams;
+  protected secretChoices = secretChoices;
   protected settings = PROCESS_SETTINGS;
   protected legend = Object.values(STYLES);
   name = signal('');
@@ -515,9 +488,6 @@ export class Editor implements AfterViewInit, OnDestroy {
   loaded = signal(false);
   message = signal('');
   error = signal('');
-  /** The versions of the saved process, newest (current) first. */
-  versions = signal<ProcessVersion[]>([]);
-  private versionsAt = 0;
   /** The version shown read-only on the canvas instead of the working copy. */
   viewing = signal<ProcessVersion | null>(null);
   /** The working copy (name and XML, unsaved edits included) while a version is viewed. */
@@ -594,26 +564,6 @@ export class Editor implements AfterViewInit, OnDestroy {
         .map((e) => e.businessObject as ModdleElement),
     );
     this.select([]);
-  }
-
-  protected showHistory() {
-    this.tab.set('history');
-    this.loadVersions();
-  }
-
-  private loadVersions() {
-    if (!this.savedId) return;
-    this.api.versions(this.savedId).subscribe({
-      next: (list) => {
-        this.versionsAt = Date.now();
-        this.versions.set(list);
-      },
-      error: (e) => this.error.set('Could not load the versions: ' + errorText(e)),
-    });
-  }
-
-  protected ago(iso: string): string {
-    return relativeTime(iso, this.versionsAt);
   }
 
   /** Read-only while a version is viewed: no keyboard shortcuts; the CSS of .read-only blocks the mouse. */
@@ -743,10 +693,10 @@ export class Editor implements AfterViewInit, OnDestroy {
     return this.value(ps, 'aiProvider') || this.globalOf(ps, section, f) || 'claude';
   }
 
-  /** The stored secret name when it is not in the list (deleted, or the list is not loaded), so the select still shows it. */
-  protected unknownSecret(ps: Target, field: string): string {
+  /** The stored secret name when it is not among choices (deleted, other host, or the list is not loaded), so the select still shows it. */
+  protected unknownSecret(ps: Target, field: string, choices = this.secrets()): string {
     const name = this.value(ps, field);
-    return name && !this.secrets().some((s) => s.name === name) ? name : '';
+    return name && !choices.some((s) => s.name === name) ? name : '';
   }
 
   protected update(sel: Target, field: string, event: Event) {
@@ -841,45 +791,6 @@ export class Editor implements AfterViewInit, OnDestroy {
     this.modeling().updateProperties(sel.element, { 'runner:process': id, name });
   }
 
-  /** Creates the webhook URL, or replaces it, and shows it. */
-  protected async createWebhook() {
-    this.error.set('');
-    this.busy.set(true);
-    try {
-      const { path } = await firstValueFrom(this.api.createWebhook(this.savedId));
-      this.hookUrl.set(location.origin + path);
-      this.hasWebhook.set(true);
-    } catch (e) {
-      this.error.set('Could not create the webhook URL: ' + errorText(e));
-    } finally {
-      this.busy.set(false);
-    }
-  }
-
-  protected async removeWebhook() {
-    this.error.set('');
-    this.busy.set(true);
-    try {
-      await firstValueFrom(this.api.deleteWebhook(this.savedId));
-      this.hookUrl.set('');
-      this.hasWebhook.set(false);
-    } catch (e) {
-      this.error.set('Could not remove the webhook URL: ' + errorText(e));
-    } finally {
-      this.busy.set(false);
-    }
-  }
-
-  protected async copyUrl(url: string) {
-    try {
-      // Not there on a plain-HTTP page that is not localhost.
-      await navigator.clipboard.writeText(url);
-      this.message.set('URL copied.');
-    } catch {
-      this.error.set('Could not copy: select the URL and copy it.');
-    }
-  }
-
   /** Saves the diagram; creates the process on the first save. Returns the process id, or null on failure. */
   private async persist(): Promise<string | null> {
     const name = this.name().trim();
@@ -901,7 +812,7 @@ export class Editor implements AfterViewInit, OnDestroy {
         this.router.navigate(['/processes', this.savedId], { replaceUrl: true });
       }
       this.message.set('Saved at ' + new Date().toLocaleTimeString());
-      if (this.tab() === 'history') this.loadVersions();
+      this.history()?.load();
       return this.savedId;
     } catch (e) {
       this.error.set(errorText(e));

@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path"
@@ -38,6 +41,20 @@ func env(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// cookieSecure reports whether the session cookie gets the Secure attribute (COOKIE_SECURE=true): the
+// browser then sends it over HTTPS only, which is right behind a TLS proxy.
+func cookieSecure() bool { return os.Getenv("COOKIE_SECURE") == "true" }
+
+// exposed reports whether the listen address addr (ADDR) can be reached from other machines.
+func exposed(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return true // not a listen address: the server will not start with it either
+	}
+	ip, err := netip.ParseAddr(host)
+	return host != "localhost" && (err != nil || !ip.IsLoopback()) // "" (all interfaces) and other names count as exposed
 }
 
 func fatal(msg string, err error) {
@@ -74,6 +91,13 @@ func main() {
 		close(schedDone)
 	}()
 	addr := env("ADDR", "127.0.0.1:8080")
+	if v := os.Getenv("COOKIE_SECURE"); v != "" && v != "true" && v != "false" {
+		fatal("read COOKIE_SECURE", errors.New("it must be true or false, not "+strconv.Quote(v)))
+	}
+	if exposed(addr) && !cookieSecure() {
+		slog.Warn("the server can be reached from other machines over plain HTTP: passwords and session cookies "+
+			"are sent unencrypted. Put it behind a TLS reverse proxy and set COOKIE_SECURE=true", "addr", addr)
+	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           routes(store, auth, sched, env("STATIC_DIR", "../frontend/dist/frontend/browser")),
@@ -281,16 +305,25 @@ func (h *api) login(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	// The name is untrusted: capped (valid ones have at most 64 bytes); TextHandler quotes it.
+	name := in.Username[:min(len(in.Username), 64)]
+	userKey, client := "user "+name, "client "+clientKey(r.RemoteAddr)
+	if wait := h.a.logins.start(userKey, client); wait > 0 {
+		slog.Warn("login throttled", "user", name, "remote", r.RemoteAddr)
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		httpError(w, http.StatusTooManyRequests, "too many failed logins: try again later")
+		return
+	}
 	token, u, ok := h.a.Login(in.Username, in.Password)
 	if !ok {
-		// The name is untrusted: capped (valid ones have at most 64 bytes); TextHandler quotes it.
-		slog.Warn("login failed", "user", in.Username[:min(len(in.Username), 64)], "remote", r.RemoteAddr)
+		slog.Warn("login failed", "user", name, "remote", r.RemoteAddr)
 		httpError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
+	h.a.logins.succeeded(userKey, client)
 	slog.Info("login", "user", u.Username, "remote", r.RemoteAddr)
-	// Not Secure: the server serves plain HTTP on localhost by default.
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
+	// Secure only with COOKIE_SECURE=true: by default the server serves plain HTTP on localhost.
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: cookieSecure(),
 		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
 	writeJSON(w, http.StatusOK, map[string]string{"username": u.Username, "role": u.Role})
 }
@@ -299,7 +332,8 @@ func (h *api) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		h.a.Logout(c.Value)
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", HttpOnly: true, Secure: cookieSecure(),
+		SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -362,7 +396,7 @@ func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, s
 			return p, "", false
 		}
 	}
-	if !h.secretsExist(w, g.Secrets()) {
+	if !h.secretsExist(w, g.Secrets(), g.Settings["webhookSecret"]) {
 		return p, "", false
 	}
 	// Only direct scripts count here; scripts reached through call_process or for_each are checked when the
@@ -374,8 +408,10 @@ func (h *api) checkedProcess(w http.ResponseWriter, r *http.Request) (Process, s
 	return p, strings.TrimSpace(in.Note), true
 }
 
-// secretsExist answers 400 and returns false when one of the named secrets does not exist.
-func (h *api) secretsExist(w http.ResponseWriter, names []string) bool {
+// secretsExist answers 400 and returns false when one of the named secrets does not exist, or when the
+// secret webhookSecret ("" for none) is not bound to webhookSecretHost: the webhook would answer every
+// call with 401 (api.signed).
+func (h *api) secretsExist(w http.ResponseWriter, names []string, webhookSecret string) bool {
 	if len(names) == 0 {
 		return true
 	}
@@ -389,6 +425,10 @@ func (h *api) secretsExist(w http.ResponseWriter, names []string) bool {
 			httpError(w, http.StatusBadRequest, "secret "+name+" does not exist")
 			return false
 		}
+	}
+	if webhookSecret != "" && secrets[webhookSecret].Host != webhookSecretHost {
+		httpError(w, http.StatusBadRequest, "webhookSecret: secret "+webhookSecret+" must be bound to the host "+webhookSecretHost)
+		return false
 	}
 	return true
 }

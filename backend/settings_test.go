@@ -11,9 +11,17 @@ import (
 	"testing"
 )
 
-// setGlobal replaces the global settings of s with m.
+// setGlobal replaces the global settings of s with m; the outbound allow-list stays that of newStore
+// (the fake servers on 127.0.0.1) unless m sets it.
 func setGlobal(t *testing.T, s *Store, m map[string]string) {
 	t.Helper()
+	m = maps.Clone(m)
+	if m == nil {
+		m = map[string]string{}
+	}
+	if _, ok := m["outboundAllow"]; !ok {
+		m["outboundAllow"] = "127.0.0.1"
+	}
 	if _, err := s.SaveSettings(m, "tester"); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +184,8 @@ func TestImportEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantSettings := map[string]string{"smtpHost": "127.0.0.1", "smtpPort": port, "smtpUser": "bob", "smtpFrom": "env@x.y",
-		"smtpTLS": "auto", "smtpSecret": "smtp-2", "serverLogLevel": "warn"}
+		"smtpTLS": "auto", "smtpSecret": "smtp-2", "serverLogLevel": "warn",
+		"outboundAllow": "127.0.0.1"} // seeded once: the imported mail server is on an internal address
 	wantSecrets := map[string]Secret{"smtp": {"older", "other.example:25"}, "smtp-2": {"env-pw-123", "127.0.0.1:" + port}}
 	check := func(what string) {
 		t.Helper()
@@ -191,7 +200,8 @@ func TestImportEnv(t *testing.T) {
 			t.Fatalf("%s: history = %+v (%v), want %d rows", what, hist, err, len(wantSettings))
 		}
 		for _, c := range hist {
-			if c.ChangedBy != "env import" || c.OldValue != "" || c.NewValue != wantSettings[c.Key] {
+			by := map[bool]string{false: "env import", true: "outbound seed"}[c.Key == "outboundAllow"]
+			if c.ChangedBy != by || c.OldValue != "" || c.NewValue != wantSettings[c.Key] {
 				t.Errorf("%s: history row %+v", what, c)
 			}
 		}
@@ -201,7 +211,8 @@ func TestImportEnv(t *testing.T) {
 		t.Errorf("stored value of smtp-2 = %q, want it encrypted", raw)
 	}
 	wantLines(t, "first start", sys.String(), []string{`level=INFO msg="imported environment variables`,
-		`vars="SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS SMTP_FROM LOG_LEVEL"`}, []string{"env-pw-123", "level=WARN"})
+		`vars="SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS SMTP_FROM LOG_LEVEL"`,
+		`were added to the setting outboundAllow" hosts=127.0.0.1`}, []string{"env-pw-123", "level=WARN"})
 
 	// The imported settings send mail as the env vars did: this server offers no STARTTLS.
 	if _, err := s.db.Exec(`INSERT INTO processes(id, name, xml, saved_by) VALUES('p1', 'p1', '', '')`); err != nil {
@@ -308,7 +319,7 @@ func TestImportEnvCases(t *testing.T) {
 			}
 			settings, _ := s.LoadSettings()
 			secrets, _ := s.LoadSecrets()
-			if len(settings) != 7 || !reflect.DeepEqual(secrets, map[string]Secret{"smtp": {"env-pw-123", "127.0.0.1:2525"}}) {
+			if len(settings) != 8 || !reflect.DeepEqual(secrets, map[string]Secret{"smtp": {"env-pw-123", "127.0.0.1:2525"}}) {
 				t.Errorf("after the repair: settings = %v, secrets = %v", settings, secrets)
 			}
 		})

@@ -169,7 +169,7 @@ func sendMail(ctx context.Context, c smtpConfig, to, subject, body string) error
 	}
 	ctx, cancel := context.WithTimeout(ctx, smtpTimeout)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(c.host, c.port))
+	conn, err := outboundDial(ctx, "tcp", net.JoinHostPort(c.host, c.port))
 	if err != nil {
 		return fmt.Errorf("smtp connect: %w", err)
 	}

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -16,6 +18,10 @@ import (
 const (
 	sessionTTL    = 12 * time.Hour
 	sessionCookie = "session"
+	// A user name and a client address may each fail maxLoginFailures logins per loginWindow.
+	maxLoginFailures = 10
+	loginWindow      = 15 * time.Minute
+	maxLoginKeys     = 10000 // user names and client addresses counted at a time
 )
 
 var roleRank = map[string]int{"viewer": 1, "editor": 2, "admin": 3}
@@ -40,6 +46,86 @@ type Auth struct {
 	mu       sync.Mutex
 	users    map[string]User
 	sessions map[string]session
+	logins   loginLimiter
+}
+
+// bcryptSem caps the password checks of logins running at once at half the CPUs, so a flood of logins
+// (each costs a bcrypt hash before anyone is authenticated) leaves the rest to the runs.
+var bcryptSem = make(chan struct{}, max(1, runtime.NumCPU()/2))
+
+type loginCount struct {
+	n     int
+	until time.Time // the end of the window: after it the count starts again
+}
+
+// loginLimiter counts the failed logins of each user name and client address (the keys) in a fixed window.
+// shortcut: kept in memory, so a restart forgets the counts; and whoever knows a user name can lock that
+// user out by failing logins on purpose. Store the counts and add a second factor if either matters.
+type loginLimiter struct {
+	mu  sync.Mutex
+	m   map[string]loginCount
+	now func() time.Time // time.Now; tests set it
+}
+
+// start counts a login attempt for keys as failed (succeeded takes that back), so that attempts running at
+// the same time cannot pass the limit together. It returns 0, or without counting how long to wait: until
+// the window of a key with maxLoginFailures ends, or loginWindow when maxLoginKeys keys are being counted
+// (closed to all rather than open to an attacker with many addresses).
+func (l *loginLimiter) start(keys ...string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	for _, k := range keys {
+		if c := l.m[k]; c.n >= maxLoginFailures && now.Before(c.until) {
+			return c.until.Sub(now)
+		}
+	}
+	if len(l.m)+len(keys) > maxLoginKeys {
+		for k, c := range l.m { // sweep the ended windows; only when full, so not on every login
+			if !now.Before(c.until) {
+				delete(l.m, k)
+			}
+		}
+		if len(l.m)+len(keys) > maxLoginKeys {
+			return loginWindow
+		}
+	}
+	for _, k := range keys {
+		c := l.m[k]
+		if !now.Before(c.until) {
+			c = loginCount{until: now.Add(loginWindow)}
+		}
+		c.n++
+		l.m[k] = c
+	}
+	return 0
+}
+
+// succeeded resets the count of the user who logged in and takes the attempt back from the client address.
+func (l *loginLimiter) succeeded(user, client string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.m, user)
+	if c := l.m[client]; c.n > 0 {
+		c.n--
+		l.m[client] = c
+	}
+}
+
+// clientKey is what the logins of a client are counted under: the IPv4 address or the IPv6 /64 (one
+// subscriber line) of remoteAddr, the peer of the connection. X-Forwarded-For is not read, as any client
+// can set it: behind a reverse proxy all clients share the proxy's address.
+func clientKey(remoteAddr string) string {
+	ap, err := netip.ParseAddrPort(remoteAddr)
+	if err != nil {
+		return remoteAddr
+	}
+	ip := ap.Addr().Unmap()
+	if ip.Is6() {
+		p, _ := ip.Prefix(64) // cannot fail: 64 is a valid length
+		return p.String()
+	}
+	return ip.String()
 }
 
 // dummyHash makes a login for an unknown user cost as much as a wrong password (no user enumeration by timing).
@@ -51,7 +137,8 @@ func NewAuth(s *Store) (*Auth, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &Auth{store: s, users: map[string]User{}, sessions: map[string]session{}}
+	a := &Auth{store: s, users: map[string]User{}, sessions: map[string]session{},
+		logins: loginLimiter{m: map[string]loginCount{}, now: time.Now}}
 	for _, u := range list {
 		a.users[u.Username] = u
 	}
@@ -217,7 +304,10 @@ func (a *Auth) Login(name, password string) (string, User, bool) {
 	if ok {
 		hash = []byte(u.Hash)
 	}
-	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil || !ok {
+	bcryptSem <- struct{}{}
+	err := bcrypt.CompareHashAndPassword(hash, []byte(password))
+	<-bcryptSem
+	if err != nil || !ok {
 		return "", User{}, false
 	}
 	token := rand.Text() + rand.Text() // 2 x 128 bits from crypto/rand

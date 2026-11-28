@@ -383,11 +383,15 @@ func TestWebhookSignature(t *testing.T) {
 	if code != 400 || !strings.Contains(body, "secret nope does not exist") {
 		t.Errorf("save with an unknown secret: %d %s", code, body)
 	}
-	e.save(ed, id, hookXML("", nil, hookOn, `r:webhookSecret="smtp"`))
+	code, body = e.do(ed, "PUT", "/api/processes/"+id, processBody(t, "p", hookXML("", nil, hookOn, `r:webhookSecret="smtp"`)))
+	if code != 400 || !strings.Contains(body, "webhookSecret: secret smtp must be bound to the host webhook") {
+		t.Errorf("save with the secret of another host: %d %s", code, body)
+	}
+	// Bound to another host after the save, then deleted: both fail closed.
+	e.save(ed, id, hookXML("", nil, hookOn, `r:webhookSecret="gh"`))
+	putSecret(t, e.s, "gh", "It's a Secret to Everybody", "smtp.example:25")
 	code, body = e.post(path, payload, "X-Hub-Signature-256", sig)
 	expect(t, "secret of another host", code, 401, body)
-	// Deleted after the save: fails closed.
-	e.save(ed, id, hookXML("", nil, hookOn, `r:webhookSecret="gh"`))
 	if err := e.s.DeleteSecret("gh"); err != nil {
 		t.Fatal(err)
 	}

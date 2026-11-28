@@ -23,7 +23,16 @@ func newStore(t *testing.T, data map[string]string) *Store {
 	if err := s.ReplaceData("p1", data); err != nil {
 		t.Fatal(err)
 	}
+	allowLocal(t, s)
 	return s
+}
+
+// allowLocal puts 127.0.0.1, where the fake servers of the tests listen, on the outbound allow-list of s.
+func allowLocal(t *testing.T, s *Store) {
+	t.Helper()
+	if _, err := s.db.Exec(`INSERT INTO settings(key, value) VALUES('outboundAllow', '127.0.0.1')`); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // allAdmins is the adminAt of a run in which every process was saved by an admin.

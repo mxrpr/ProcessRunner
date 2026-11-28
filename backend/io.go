@@ -20,6 +20,9 @@ type ioSpec struct {
 	// outPrefixes are user-named outputs <prefix><name> picked from the result (json: and header: of
 	// http_request and webhook_start, the latter's query:, for_each's collect:).
 	outPrefixes []string
+	// lines is the input in which data must not add a line (the headers of http_request): its text is
+	// expanded line by line (expandHeaders), and a data value must be exactly one line.
+	lines string
 	// assign: each input is written to the data key of its name, in order (later inputs see the earlier
 	// values), with the extra source calc. No mapped outputs.
 	assign bool
@@ -36,7 +39,7 @@ var ioSpecs = map[string]ioSpec{
 	"for_each": {in: []string{"items"}, out: []string{"count"}, extraIn: true, extraOut: true,
 		outPrefixes: []string{"collect:"}},
 	"http_request": {in: []string{"url", "method", "headers", "body"}, out: []string{"status", "body"},
-		outPrefixes: []string{"json:", "header:"}},
+		lines: "headers", outPrefixes: []string{"json:", "header:"}},
 	"set_data":  {extraIn: true, assign: true},
 	"transform": {in: []string{"value"}, out: []string{"result"}},
 	"wait":      {in: []string{"seconds", "until"}, out: []string{"waitedSec"}},
@@ -191,6 +194,15 @@ func resolveInputs(n *Node, vars map[string]string, owner string) (map[string]st
 			v, ok := vars[in.Value]
 			if !ok {
 				return nil, fmt.Errorf("input %s: the %s has no data value %s", in.Name, owner, in.Value)
+			}
+			if in.Name == sp.lines && (strings.ContainsAny(v, "\r\n") || strings.TrimSpace(v) == "") {
+				return nil, fmt.Errorf("input %s: the data value %s must be exactly one Name: value line", in.Name, in.Value)
+			}
+			m[in.Name] = v
+		case in.Name == sp.lines:
+			v, err := expandHeaders(in.Value, vars)
+			if err != nil {
+				return nil, err
 			}
 			m[in.Name] = v
 		case in.Name == raw:

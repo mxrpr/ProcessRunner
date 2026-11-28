@@ -84,7 +84,8 @@ func (r *runner) aiStep(g *Graph, n *Node, step *Step, in map[string]string) (ma
 func askClaude(ctx context.Context, c aiConfig, system, prompt string) (string, error) {
 	// WithoutEnvironmentDefaults: ANTHROPIC_* env vars must not change where the key goes (or which key).
 	client := anthropic.NewClient(option.WithoutEnvironmentDefaults(), option.WithAPIKey(c.key),
-		option.WithBaseURL(c.baseURL), option.WithMaxRetries(claudeMaxRetries))
+		option.WithBaseURL(c.baseURL), option.WithMaxRetries(claudeMaxRetries),
+		option.WithHTTPClient(&http.Client{Transport: outboundTransport}))
 	var text strings.Builder
 	var refused bool
 	var category, explanation string
@@ -169,7 +170,7 @@ func askOpenAI(ctx context.Context, c aiConfig, system, prompt string) (string, 
 	if c.key != "" {
 		req.Header.Set("Authorization", "Bearer "+c.key)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := (&http.Client{Transport: outboundTransport}).Do(req)
 	if err != nil {
 		return "", fmt.Errorf("openai request: %w", err)
 	}

@@ -1,4 +1,4 @@
-import { GLOBAL_SETTINGS, globalDefault, PROCESS_SETTINGS } from './setting-fields';
+import { GLOBAL_SETTINGS, globalDefault, PROCESS_SETTINGS, secretChoices } from './setting-fields';
 
 const GLOBALS = {
   smtpHost: 'smtp.example.com',
@@ -53,8 +53,33 @@ describe('setting sections', () => {
     );
     expect(names(GLOBAL_SETTINGS)).not.toContain('webhookEnabled');
     expect(names(GLOBAL_SETTINGS)).not.toContain('webhookSecret');
+    expect(names(GLOBAL_SETTINGS)).toContain('outboundAllow');
+    expect(names(PROCESS_SETTINGS)).not.toContain('outboundAllow');
     expect(names(PROCESS_SETTINGS)).not.toContain('serverLogLevel');
     expect(names(GLOBAL_SETTINGS)).toContain('serverLogLevel');
     expect(names(GLOBAL_SETTINGS)).not.toContain('timerEnabled');
+  });
+});
+
+describe('secretChoices', () => {
+  const secrets = [
+    { name: 'smtp', host: 'smtp.example.com:587' },
+    { name: 'hook-a', host: 'webhook' },
+    { name: 'ai', host: 'https://api.example.com' },
+    { name: 'hook-b', host: 'webhook' },
+  ];
+  const field = (name: string) =>
+    PROCESS_SETTINGS.flatMap((s) => s.fields).find((f) => f.name === name)!;
+
+  it('offers only webhook secrets for the webhook signature', () => {
+    expect(secretChoices(field('webhookSecret'), secrets).map((s) => s.name)).toEqual([
+      'hook-a',
+      'hook-b',
+    ]);
+    expect(secretChoices(field('webhookSecret'), secrets.slice(0, 1))).toEqual([]);
+  });
+
+  it('offers every secret for the other secret fields', () => {
+    expect(secretChoices(field('smtpSecret'), secrets)).toEqual(secrets);
   });
 });

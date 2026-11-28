@@ -84,8 +84,9 @@ cd ProcessRunner
 ./start.sh                   # builds the UI (if not built) and the server, starts it in the background
 ```
 
-`./start.sh` listens on `0.0.0.0:8080`, which is reachable from your network. Use `ADDR=127.0.0.1:8080 ./start.sh` for this machine
-only. It writes the log to `backend/data/server.log` and the PID to `backend/data/server.pid`. `./stop.sh` stops the server.
+`./start.sh` listens on `0.0.0.0:8080`, which is reachable from your network over plain HTTP: the server log warns about it
+at each start. Put a TLS proxy in front and set `COOKIE_SECURE=true`, or use `ADDR=127.0.0.1:8080 ./start.sh` for this machine
+only (see [Server](docs/configuration.md#server)). It writes the log to `backend/data/server.log` and the PID to `backend/data/server.pid`. `./stop.sh` stops the server.
 After changing frontend code, run `(cd frontend && npx ng build)` or delete `frontend/dist`, then restart.
 
 **First login:** on the first start the server creates the user `admin` with a random password. The password is printed
@@ -98,6 +99,15 @@ your own users on the Users page.
 `backend/data/secret.key`: back it up separately, as the secret values cannot be read without it. `SMTP_*` and
 `LOG_LEVEL` are imported into the Settings page once and then ignored, so remove them when the log says so.
 `secrets.json.migrated` and older backups still hold the secrets in plain text; delete them once all works.
+
+**Upgrading to the version with the outbound filter:** processes no longer connect to internal addresses
+(`localhost`, private networks, the cloud metadata address). The first start puts the internal SMTP, IMAP and AI
+hosts of the global settings on **Settings → Outbound allow-list** and logs them. Add yourself what else your
+processes need: internal hosts in process settings and in `http_request` URLs, and an internal `HTTP(S)_PROXY`.
+Until then such a step fails with `... is an internal address: an admin can add <host> to Settings → Outbound
+allow-list`. See [Outbound allow-list](docs/configuration.md#outbound-allow-list). Logins are now limited (10
+failures per 15 minutes per user name and per client address, then 429), see
+[Authentication and sessions](docs/configuration.md#authentication-and-sessions).
 
 Development mode, in two terminals, with live reload of the UI:
 
@@ -147,7 +157,7 @@ Things to know when running in Docker:
 
 The full guide is in [docs/configuration.md](docs/configuration.md):
 
-- [Server](docs/configuration.md#server): environment variables (`ADDR`, `DATA_DIR`, `SECRET_KEY`), TLS proxy,
+- [Server](docs/configuration.md#server): environment variables (`ADDR`, `DATA_DIR`, `SECRET_KEY`, `COOKIE_SECURE`), TLS proxy,
   backup
 - [Authentication and sessions](docs/configuration.md#authentication-and-sessions): login cookie, passwords, first
   admin, reverse proxy
@@ -322,7 +332,9 @@ What an element reads from and writes to the process data is its parameter mappi
   No match before `timeoutSec` fails the step. Only UTF-8 and US-ASCII bodies are decoded.
 - `ai_prompt`'s `reply` is the first 64 KiB of the model's answer.
 - `http_request` sends `method` (default `GET`; `GET POST PUT PATCH DELETE HEAD`, any case) to `url` (http or
-  https) with `headers` (one `Name: value` per line) and `body`. A non-2xx status is a result, not an error:
+  https) with `headers` (as text one `Name: value` per line, each line filled in on its own; from a data key
+  exactly one such line) and `body`. A URL on an internal address needs an entry in the
+  [outbound allow-list](docs/configuration.md#outbound-allow-list). A non-2xx status is a result, not an error:
   map `status` and branch on it. A network error or the timeout fails the step. Up to 1 MiB of the response is
   read; `body` keeps the first 64 KiB. `json:<path>` picks a value from the response JSON: keys and array
   indexes separated by dots (`items.0.id`; each part 1-64 characters of `A-Z a-z 0-9 _ . -`, so keys with
@@ -451,7 +463,7 @@ only sent to the host it is bound to. A called process uses its own settings and
 | `logLevel` | `debug`, `info` (default), `warn` or `error` |
 | `timerEnabled` | `true` or `false` (default): run the process on its timer start's schedule |
 | `webhookEnabled` | `true` or `false` (default): start the process when its webhook URL gets a `POST` |
-| `webhookSecret` | optional secret (bound to the host `webhook`): requests must be signed with it in `X-Hub-Signature-256` |
+| `webhookSecret` | optional secret (bound to the host `webhook`, checked on save: 400 otherwise): requests must be signed with it in `X-Hub-Signature-256` |
 
 AI providers:
 
@@ -572,16 +584,19 @@ Admins see deleted processes on the Processes page: `GET /api/processes/deleted`
 The global settings are a flat JSON object of setting name to value; a setting that is not set is missing.
 The names are those of the [process settings](#process-settings) without `timerEnabled`, `webhookEnabled` and
 `webhookSecret`, plus `serverLogLevel`
-(`debug`, `info` (default), `warn`, `error`). Secrets are named, never stored here.
+(`debug`, `info` (default), `warn`, `error`) and `outboundAllow`: the host names, IP addresses and CIDR ranges
+on internal networks that processes may connect to, separated by commas, spaces or line breaks, see
+[Outbound allow-list](docs/configuration.md#outbound-allow-list). Secrets are named, never stored here.
 
 - `GET /api/settings` (editor): the settings; the editor shows them as the defaults of empty process settings.
 - `PUT /api/settings` (admin): replaces all of them with the body (a missing or empty setting is unset) and
   returns them as stored. Values are checked like process settings, and at most 500 bytes without control
-  characters; an unknown name, or a secret that does not exist, is a 400.
+  characters (`outboundAllow` may hold line breaks); an unknown name, a secret that does not exist, or an
+  `outboundAllow` entry that is not a host name, IP address or CIDR range, is a 400.
 - `GET /api/settings/history` (admin): the newest 200 changes, newest first, as
   `[{changedAt, changedBy, key, oldValue, newValue}]` (`""` = not set). Every change is recorded with its save;
   `changedBy` is `env import` for the one-time import of the old environment variables, see
-  [Server](docs/configuration.md#server).
+  [Server](docs/configuration.md#server), and `outbound seed` for the one-time start of the outbound allow-list.
 
 ### Users (API)
 
@@ -606,7 +621,8 @@ request URL's origin `scheme://host[:port]` (lower case) for `http_request`, or 
 `webhookSecret` (which is only compared, never sent).
 Editors can change process settings, so the engine uses a secret only when the process's
 host:port, base URL or request origin matches the binding exactly; otherwise the step fails. That the secrets
-named in the process settings and in `http_request` steps exist is checked on save. Secret values never go into
+named in the process settings and in `http_request` steps exist is checked on save, and also that a
+`webhookSecret` is bound to `webhook`. Secret values never go into
 run logs, errors, data or script env vars: any value used in a run is replaced by `[secret]` in step
 inputs, outputs, errors and data writes. In `runner.db` the values are encrypted (AES-256-GCM, stored as
 `v1:` + base64 of nonce and ciphertext, the secret's name authenticated with it); the key is `SECRET_KEY` or

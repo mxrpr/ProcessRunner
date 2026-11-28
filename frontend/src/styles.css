@@ -619,6 +619,11 @@ app-editor {
 .panel p {
   margin: 0;
 }
+/* Panels split out of the editor lay out as if their content were in the editor's template. */
+app-history-panel,
+app-webhook-panel {
+  display: contents;
+}
 /* Process settings: one card per section (SMTP, IMAP, AI, Logging). */
 .settings-card {
   background: var(--grey-0);
@@ -634,11 +639,13 @@ app-editor {
 .settings-card > label {
   margin: var(--space-3) var(--space-3) 0;
 }
-/* Inputs and Outputs cards of an element (io-panel). */
+/* Inputs and Outputs cards of an element (io-panel), and the URL part of the Webhook card (webhook-panel). */
 .settings-card > .io-param,
 .settings-card > .io-add,
 .settings-card > .io-hint,
-.settings-card > .empty {
+.settings-card > .empty,
+.settings-card > app-webhook-panel > .io-add,
+.settings-card > app-webhook-panel > .io-hint {
   margin: var(--space-3) var(--space-3) 0;
 }
 .io-param {

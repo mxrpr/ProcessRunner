@@ -185,8 +185,8 @@ func NewStore(dir string) (*Store, error) {
 		return nil, fmt.Errorf("open runner.db: %w", err)
 	}
 	s := &Store{dir: dir, db: db}
-	// In this order: both imports store secrets, which needs the key.
-	for _, step := range []func() error{s.initSecrets, s.importJSON, s.importEnv} {
+	// In this order: both imports store secrets, which needs the key, and the seed reads the imported settings.
+	for _, step := range []func() error{s.initSecrets, s.importJSON, s.importEnv, s.seedOutboundAllow} {
 		if err := step(); err != nil {
 			db.Close()
 			return nil, err

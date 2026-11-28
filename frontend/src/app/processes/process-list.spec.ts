@@ -66,4 +66,23 @@ describe('ProcessList', () => {
     http.verify();
     expect(fixture.nativeElement.textContent).not.toContain('Deleted processes');
   });
+
+  it('shows editors the new and delete controls, and a viewer only the list', () => {
+    const editor = setup('editor');
+    http.expectOne('/api/processes').flush(LIVE);
+    editor.detectChanges();
+    expect(editor.nativeElement.textContent).toContain('New process');
+    expect(editor.nativeElement.textContent).toContain('Delete');
+    TestBed.resetTestingModule();
+
+    const viewer = setup('viewer');
+    http.expectOne('/api/processes').flush(LIVE);
+    viewer.detectChanges();
+    const el: HTMLElement = viewer.nativeElement;
+    expect(el.textContent).toContain('Invoices');
+    expect(el.textContent).toContain('Runs');
+    expect(el.textContent).not.toContain('New process');
+    expect(el.querySelectorAll('button').length).toBe(0);
+    http.verify();
+  });
 });

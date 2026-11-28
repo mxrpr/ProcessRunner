@@ -31,6 +31,7 @@ Environment variables, read at startup:
 | `ADDR` | `127.0.0.1:8080` (`./start.sh` and Docker: `0.0.0.0:8080`) | listen address |
 | `DATA_DIR` | `./data` (Docker: `/data`) | where processes, runs, data, logs, users and secrets are stored, see [Data directory and backup](#data-directory-and-backup) |
 | `STATIC_DIR` | `../frontend/dist/frontend/browser` | the built UI |
+| `COOKIE_SECURE` | `false` | `true` marks the session cookie `Secure`, so the browser sends it over HTTPS only: set it behind a TLS proxy. Another value than `true` or `false` stops the start |
 | `SECRET_KEY` | the file `DATA_DIR/secret.key` | key that encrypts the secret values: the base64 text of 32 bytes (`openssl rand -base64 32`), see [Secrets](#secrets) |
 
 Everything else is in the database, on the [Settings](#settings) page.
@@ -44,7 +45,10 @@ After the import these variables are not read any more: a start with one of them
 naming it, so remove them.
 
 The server speaks plain HTTP. Passwords and session cookies are not encrypted on the network, so put a TLS
-reverse proxy (nginx, Caddy, Traefik) in front of it when it is reachable from other machines.
+reverse proxy (nginx, Caddy, Traefik) in front of it when it is reachable from other machines, and set
+`COOKIE_SECURE=true`. When `ADDR` is not a loopback address (`127.0.0.1`, `[::1]`, `localhost`) and
+`COOKIE_SECURE` is not `true`, the start logs one warning that says so. `./start.sh` and Docker listen on
+`0.0.0.0:8080`, so they show it until `COOKIE_SECURE=true` is set (or `ADDR=127.0.0.1:8080`).
 
 The API also refuses cross-origin and non-JSON requests, and a reverse proxy must pass `Host` on unchanged, see
 [Authentication and sessions](#authentication-and-sessions). The routes are in the [API reference](api.md).
@@ -84,9 +88,11 @@ The API also refuses cross-origin and non-JSON requests, and a reverse proxy mus
 - **Login:** `POST /api/login` with a user name and password. The server answers with the cookie `session`: a
   random token (256 bits), `HttpOnly`, `SameSite=Strict`, path `/`, valid for 12 hours from the login (it is
   not extended while you work). Log in again after that.
-- **Not `Secure`:** the server speaks plain HTTP, so it never sets `Secure`. Behind a TLS proxy add it there, for
-  example nginx 1.19.3 or newer: `proxy_cookie_flags session secure;`. The cookie works over HTTPS without it,
-  but a browser would also send it over plain HTTP to the same host.
+- **`Secure` only with `COOKIE_SECURE=true`:** the server speaks plain HTTP, so by default the cookie is not
+  `Secure`. Behind a TLS proxy set `COOKIE_SECURE=true` (see [Server](#server)): the login and logout cookies
+  then carry `Secure`. Without it the cookie works over HTTPS too, but a browser would also send it over plain
+  HTTP to the same host. Do not set it when users open the server over plain HTTP on another host than
+  `localhost`: their browsers would drop the cookie, and nobody could log in.
 - **Logout:** `POST /api/logout` ends that session on the server and clears the cookie.
 - **Sessions live in memory:** a server restart logs everyone out.
 - **Sessions end at once** for a user who is deleted, and for a user whose role or password is changed
@@ -95,9 +101,20 @@ The API also refuses cross-origin and non-JSON requests, and a reverse proxy mus
 - **Passwords:** 8 to 72 bytes (bcrypt reads at most 72), stored as bcrypt hashes. A login for an unknown user
   costs as much time as one with a wrong password. Wrong logins are logged at warn with the remote address.
 - **User names:** 1 to 64 characters of `A-Z a-z 0-9 _ . -`.
-- **No login rate limit:** the server does not slow down or lock out repeated wrong passwords. Use long
-  passwords, and when the server is reachable from the internet limit `/api/login` in the proxy (nginx
-  `limit_req`, or a fail2ban rule on the `login failed` lines of the server log).
+- **Login limit:** 10 failed logins per 15 minutes are allowed for a user name, and 10 for a client address
+  (the IPv4 address or IPv6 /64 of the connection). After that every login for that name, or from that
+  address, gets 429 with a `Retry-After` header (seconds) until the 15 minutes that began with the first
+  failure are over; the password is not looked at. A successful login resets the user's count. Throttled
+  attempts are logged at warn as `login throttled` with the user name and the remote address.
+  - The counts are in memory (a restart clears them) for at most 10,000 names and addresses; when that table is
+    full, logins for new names and addresses get 429 until entries expire.
+  - **Behind a reverse proxy all clients share the proxy's address**, as the server does not trust
+    `X-Forwarded-For`: ten failures by anyone then stop all logins for up to 15 minutes, and only the limit per
+    user name tells clients apart. Limit `/api/login` per client in the proxy as well (nginx `limit_req`).
+  - Whoever knows a user name can lock that user out by failing logins on purpose. The limit slows guessing
+    down; it does not replace long passwords.
+  - The server checks only a few passwords at the same time (half the CPUs), so a flood of logins cannot use
+    all of them.
 - **First admin:** when there are no users, the first start creates `admin` with a random password and prints
   `Created user "admin" with password ... (shown only once)` to stdout. With `./start.sh` that goes to
   `backend/data/server.log`, and `start.sh` shows the line when its start created it; in Docker use
@@ -162,11 +179,14 @@ bash -c "$RUNNER_TITLE"
 Always quote `"$RUNNER_X"`, never `eval` or `source` a value, never pass one to `sh -c`, and check it before
 you use it as a file name or as an option (a value that starts with `-`).
 
-**Outgoing requests have no address filter.** `http_request`, the AI base URL and the SMTP and IMAP hosts can
-reach any address the server can: `localhost`, the cloud metadata address and your internal network.
-Editors can set these in a process, so anyone who is an editor can probe those services and send them requests. There
-is no allow list today. Limit who is an editor, and run the server where that reach is acceptable (a network
-segment or firewall rules for outgoing traffic).
+**Outgoing connections to internal addresses are refused.** Editors choose the `http_request` URL, the AI base
+URL and the SMTP and IMAP hosts of a process, so without a filter they could probe and call `localhost`, the
+cloud metadata address and your internal network from the server. The server refuses to connect to such an
+address unless an admin has put the target on the [outbound allow-list](#outbound-allow-list). The check is
+made on the IP address that is dialled, so a redirect and a name that resolves to an internal address are
+covered. Public addresses are not filtered: an editor can still send requests to any server on the internet.
+With `HTTP_PROXY`/`HTTPS_PROXY` set, the server connects to the proxy only, and filtering the targets is the
+proxy's job.
 
 **Secrets are bound to hosts.** An editor cannot send a secret anywhere but the host it was stored with, see
 [Secrets](#secrets). Values are replaced by `[secret]` in run logs, errors and data, but a script runs as the
@@ -190,6 +210,41 @@ A process overrides them per group, and a group is never mixed:
 So an editor cannot point a process at another mail server and still get the global user and password. The
 editor shows a hint for this on each card, and `default: ...` in the fields that the global settings fill.
 Changes need no restart: they apply to the next mail or AI step, and for the process log to the next run.
+
+### Outbound allow-list
+
+`http_request`, `ai_prompt`, `send_mail` and `receive_mail` do not connect to internal addresses:
+
+- loopback (`127.0.0.0/8`, `::1`) and the unspecified address (`0.0.0.0/8`, `::`),
+- private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) and carrier-grade NAT
+  (`100.64.0.0/10`),
+- link-local (`169.254.0.0/16` with the cloud metadata address `169.254.169.254`, `fe80::/10`) and multicast,
+- the same written as IPv4-mapped IPv6 (`::ffff:10.0.0.1`).
+
+The global setting **Outbound allow-list** (`outboundAllow`) holds the exceptions: host names, IP addresses and
+CIDR ranges, separated by commas, spaces or line breaks, at most 500 bytes in all. For example:
+
+```
+mail.corp.lan, localhost
+10.20.0.0/16
+```
+
+- A **host name** allows the connection when it is the host written in the URL or setting (any case), whatever
+  address it resolves to. No wildcards.
+- An **IP address or range** allows every connection to an address inside it, by whatever name.
+- `0.0.0.0/0, ::/0` allows everything, which turns the filter off.
+- Only admins can change it, and only here: it is not a process setting. An entry that is not a host name,
+  address or range is refused on save (400). A change applies to the next connection; an open HTTP connection
+  to a removed entry may be reused for up to 90 seconds.
+
+A refused step fails without sending anything, and its error names what to add, for example
+`127.0.0.1 is an internal address: an admin can add localhost to Settings → Outbound allow-list`.
+
+**Upgrading:** the first start of a version with this filter adds the SMTP host, the IMAP host and the host of
+the AI base URL of the global settings to the list when they are, or resolve to, internal addresses, and logs
+which ones (the history shows `outbound seed`). A host that cannot be resolved at that start is not added and
+is named in a warning. Hosts in **process settings** and `http_request` URLs are not added: such a run fails
+with the error above until an admin adds the host. This happens once; an entry you remove stays removed.
 
 ## Secrets
 
@@ -277,7 +332,12 @@ Asking the model to answer with lines like `sentiment=positive` lets a following
 ## HTTP requests
 
 Used by `http_request` steps. Requests without credentials need no configuration: set the `url` input (and
-`method`, `headers`, `body` if needed) on the element, and map the outputs.
+`method`, `headers`, `body` if needed) on the element, and map the outputs. A URL on an internal address
+(`localhost`, a private network) needs an entry in the [outbound allow-list](#outbound-allow-list).
+
+`headers` as a text holds one `Name: value` per line; `${key}` is filled in line by line, once, and a value
+with a line break fails the step. `headers` from a data key must be exactly one `Name: value` line: an empty
+value or one with a line break fails the step. So data (say from a webhook) can never add a header line.
 
 For an API that needs a key, an admin stores the key on the **Secrets** page with the host set to the
 request URL's **origin**: `scheme://host[:port]` in lower case, the port only when the URL has one, no path
@@ -393,7 +453,9 @@ the header `X-Hub-Signature-256: sha256=<HMAC-SHA256 of the body, hex>`, else it
 1. As admin, add a secret on the **Secrets** page: any name, **Host** `webhook`, and a long random **Value**
    (`openssl rand -hex 32`). Only a secret with the host `webhook` can be picked here: it is compared, never
    sent, and other secrets (a mail password) must not be testable through a webhook.
-2. Pick it as **Signature secret** in the process settings, and save.
+2. Pick it as **Signature secret** in the process settings, and save. Saving a process whose signature secret
+   is not bound to the host `webhook` is refused (400), so the mistake shows in the editor and not as a 401 for
+   the sender.
 3. In GitHub: repository **Settings → Webhooks → Add webhook**; **Payload URL** = the webhook URL (through your
    TLS proxy), **Content type** `application/json`, **Secret** = the same value. Map for example
    `header:X-GitHub-Event` and `json:repository.full_name`.
@@ -430,8 +492,8 @@ the last value written per key.
 - The values of a request are untrusted. Scripts get data only as environment variables `RUNNER_<NAME>`, never
   in the script text, so a request cannot add shell commands (do not `eval` them in your script). A process
   that puts them into an `http_request` URL or body, a mail or an AI prompt passes them on as they are. In the
-  `headers` text each line is filled in on its own, and a value with a line break fails the step, so a value
-  cannot add a header.
+  `headers` text each line is filled in on its own, and a value with a line break fails the step; `headers`
+  from a data key must be one line. So a value cannot add a header.
 - The server log has every webhook call with the process and the status, never the token or the body.
 
 ## Logging

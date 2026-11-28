@@ -48,7 +48,8 @@ func origin(u *url.URL) string {
 }
 
 // expandHeaders expands ${key} in each line of the headers text on its own and refuses a value with a line
-// break, so data (say from a webhook request) cannot add a header line of its own.
+// break, so data (say from a webhook request) cannot add a header line of its own. resolveInputs calls it
+// for the headers input instead of expanding the whole text, and holds the rule for a headers data value.
 func expandHeaders(text string, vars map[string]string) (string, error) {
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
@@ -103,15 +104,7 @@ func (r *runner) httpStep(n *Node, in map[string]string) (map[string]string, err
 	if err != nil {
 		return nil, err
 	}
-	headers := in["headers"]
-	for _, i := range n.Inputs {
-		if i.Name == "headers" && i.Source == "text" {
-			if headers, err = expandHeaders(i.Value, r.vars); err != nil {
-				return nil, err
-			}
-		}
-	}
-	hdr, err := parseHeaders(headers)
+	hdr, err := parseHeaders(in["headers"]) // resolveInputs has kept data from adding lines (expandHeaders)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +124,7 @@ func (r *runner) httpStep(n *Node, in map[string]string) (map[string]string, err
 		return nil, fmt.Errorf("http request: %w", err)
 	}
 	req.Header = hdr
-	client := &http.Client{CheckRedirect: func(next *http.Request, via []*http.Request) error {
+	client := &http.Client{Transport: outboundTransport, CheckRedirect: func(next *http.Request, via []*http.Request) error {
 		if len(via) >= maxRedirects {
 			return fmt.Errorf("stopped after %d redirects", maxRedirects)
 		}

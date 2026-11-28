@@ -1,5 +1,5 @@
 // The settings that exist both per process (editor) and globally (Settings page); see README "Process settings".
-import { Settings } from './api';
+import { SecretInfo, Settings } from './api';
 
 export interface SettingField {
   name: string;
@@ -8,6 +8,8 @@ export interface SettingField {
   options?: string[];
   /** A select of the secrets from GET /api/secrets. */
   secret?: boolean;
+  /** The editor offers only the secrets with this host (the backend refuses others on save). */
+  secretHost?: string;
   /** A checkbox, on or off by default; the default removes the attribute, the other state writes "false" or "true". */
   checkbox?: 'on' | 'off';
   number?: boolean;
@@ -106,6 +108,7 @@ export const PROCESS_SETTINGS: SettingSection[] = [
         name: 'webhookSecret',
         label: 'Signature secret (host "webhook"; checks X-Hub-Signature-256)',
         secret: true,
+        secretHost: 'webhook',
       },
     ],
   },
@@ -118,6 +121,16 @@ export const GLOBAL_SETTINGS: SettingSection[] = [
     title: 'Server log',
     fields: [
       { name: 'serverLogLevel', label: 'Level', options: ['info', 'debug', 'warn', 'error'] },
+    ],
+  },
+  {
+    title: 'Outbound allow-list',
+    fields: [
+      {
+        name: 'outboundAllow',
+        label: 'Internal hosts steps may reach',
+        placeholder: 'e.g. localhost, mail.local, 10.0.0.0/8',
+      },
     ],
   },
 ];
@@ -134,4 +147,9 @@ export function globalDefault(
 ): string {
   const own = section.anchors?.some((a) => value(a) !== '');
   return own ? '' : (globals[name] ?? '');
+}
+
+/** The secrets offered for field f: only those of its secretHost when it has one. */
+export function secretChoices(f: SettingField, secrets: SecretInfo[]): SecretInfo[] {
+  return f.secretHost ? secrets.filter((s) => s.host === f.secretHost) : secrets;
 }
