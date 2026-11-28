@@ -8,7 +8,6 @@ const PROCESSES = [
   { id: 'p1', name: 'Invoices', lastRun: null, nextRun: null },
   { id: 'p2', name: 'Reports', lastRun: null, nextRun: null },
 ];
-const step = { nodeId: 'a', nodeName: 'A', type: 'start', inputs: {}, outputs: {}, error: '' };
 const RUNS = [
   {
     id: 'r1',
@@ -17,10 +16,8 @@ const RUNS = [
     error: '',
     startedAt: '2026-01-01T10:00:00Z',
     startedBy: 'ann',
-    steps: [
-      { ...step, durationMs: 1000 },
-      { ...step, durationMs: 500 },
-    ],
+    stepCount: 2,
+    durationMs: 1500,
   },
   {
     id: 'r2',
@@ -29,7 +26,8 @@ const RUNS = [
     error: 'exit code 3',
     startedAt: '2026-01-01T11:00:00Z',
     startedBy: 'bob',
-    steps: [],
+    stepCount: 0,
+    durationMs: 0,
   },
 ];
 
@@ -60,6 +58,10 @@ describe('RunList', () => {
     expect(rows[0].querySelector('.badge')!.classList).toContain('badge-ok');
     expect(rows[0].textContent).toContain('Invoices');
     expect(rows[0].textContent).toContain('ann');
+    // Steps and Duration, from the summary.
+    const cells = (r: Element) => [...r.querySelectorAll('td')].map((c) => c.textContent?.trim());
+    expect(cells(rows[0]).slice(4, 6)).toEqual(['2', '1.5 s']);
+    expect(cells(rows[1]).slice(4, 6)).toEqual(['0', '0 ms']);
     expect(rows[1].querySelector('.badge')!.textContent).toBe('failed');
     expect(rows[1].textContent).toContain('Reports');
     expect(rows[1].textContent).toContain('exit code 3');

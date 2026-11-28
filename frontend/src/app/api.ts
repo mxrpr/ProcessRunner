@@ -62,6 +62,18 @@ export interface Run {
   version?: number;
   steps: Step[];
 }
+/** A run as GET /api/runs lists it: without its steps (GET /api/runs/{id} has them). */
+export interface RunSummary {
+  id: string;
+  processId: string;
+  status: RunStatus;
+  error: string;
+  startedAt: string;
+  startedBy: string;
+  stepCount: number;
+  /** The sum of the top-level steps, as runDurationMs computes it from a whole run. */
+  durationMs: number;
+}
 /** A run that has not finished yet (GET /api/runs/active). */
 export interface ActiveRun {
   id: string;
@@ -199,7 +211,7 @@ export class Api {
 
   /** Runs of one process, or the newest 50 of all processes when processId is not given. */
   runs(processId?: string) {
-    return this.http.get<Run[]>('/api/runs', processId ? { params: { process: processId } } : {});
+    return this.http.get<RunSummary[]>('/api/runs', processId ? { params: { process: processId } } : {});
   }
   activeRuns() {
     return this.http.get<ActiveRun[]>('/api/runs/active');

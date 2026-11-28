@@ -1,8 +1,8 @@
 import { DatePipe } from '@angular/common';
 import { Component, computed, inject, input, OnInit, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
-import { Api, errorText, ProcessSummary, Run } from '../api';
-import { formatDuration, runDurationMs } from '../format';
+import { Api, errorText, ProcessSummary, RunSummary } from '../api';
+import { formatDuration } from '../format';
 
 /** Runs of one process (/processes/:id/runs), or the newest 50 of all processes (/runs). */
 @Component({
@@ -53,8 +53,8 @@ import { formatDuration, runDurationMs } from '../format';
                 <a [routerLink]="['/runs', r.id]">{{ r.startedAt | date: 'medium' }}</a>
               </td>
               <td>{{ r.startedBy }}</td>
-              <td>{{ r.steps.length }}</td>
-              <td>{{ duration(runMs(r)) }}</td>
+              <td>{{ r.stepCount }}</td>
+              <td>{{ duration(r.durationMs) }}</td>
               <td class="text-failed">{{ r.error }}</td>
             </tr>
           } @empty {
@@ -71,12 +71,11 @@ export class RunList implements OnInit {
   private api = inject(Api);
   /** Route param; absent on /runs. */
   readonly id = input<string>();
-  runs = signal<Run[]>([]);
+  runs = signal<RunSummary[]>([]);
   processes = signal<ProcessSummary[]>([]);
   names = computed(() => new Map(this.processes().map((p) => [p.id, p.name])));
   error = signal('');
   protected duration = formatDuration;
-  protected runMs = runDurationMs;
 
   ngOnInit() {
     this.api.runs(this.id()).subscribe({

@@ -44,7 +44,7 @@ A failed request answers with a status and a JSON body:
 | 409 | the user name exists already, or the change would delete or demote the last admin |
 | 413 | body over the limit |
 | 415 | `Content-Type` is not `application/json` |
-| 429 | login: too many failed logins for the user name or from the client address (10 per 15 minutes), with `Retry-After` in seconds; webhook: 4 runs of that process are already in progress |
+| 429 | login: too many failed logins for the user name or from the client address (10 per 15 minutes), with `Retry-After` in seconds; webhook: 4 runs of that process, or 32 timer and webhook runs in all, are already in progress |
 | 503 | webhook only: the server is shutting down |
 | 500 | `internal server error`; the cause is in the server log |
 
@@ -78,7 +78,7 @@ Roles: `viewer` < `editor` < `admin`; a route needs at least the role shown. "an
 | `GET /api/processes/{id}/log?lines=N` | viewer | none | 200 `{lines: [...]}`, last N lines (default 500, at most 5000) |
 | `POST /api/processes/{id}/webhook` | editor (admin when the process reaches a script) | none | 200 `{path: "/api/hooks/<token>"}`, shown once; replaces the old URL |
 | `DELETE /api/processes/{id}/webhook` | editor | none | 204; 404 when there is no URL |
-| `GET /api/runs?process=<id>` | viewer | none | 200 `[run]`, newest first: 100 of that process, or 50 of all without `process` |
+| `GET /api/runs?process=<id>` | viewer | none | 200 `[run summary]` (see [the run result](#the-run-result)), newest first: 100 of that process, or 50 of all without `process` |
 | `GET /api/runs/active` | viewer | none | 200 `[{id, processId, processName, startedBy, startedAt, currentNodeId, currentNodeName, stepCount}]` |
 | `GET /api/runs/{id}` | viewer | none | 200 the [run](#the-run-result) |
 | `GET /api/stats` | viewer | none | 200 host, server and run figures, see [Dashboard API](../README.md#dashboard-api) |
@@ -105,7 +105,7 @@ Notes:
 
 ## The run result
 
-`POST /api/processes/{id}/run`, `GET /api/runs/{id}` and the lists of `GET /api/runs` return runs:
+`POST /api/processes/{id}/run` and `GET /api/runs/{id}` return runs:
 
 | Field | Meaning |
 |---|---|
@@ -128,6 +128,10 @@ Each step:
 | `durationMs` | how long the step took |
 
 Secret values in a run are replaced by `[secret]`. A run is stopped at the first error or after 1000 steps.
+
+The lists of `GET /api/runs` return a summary of each run instead, without its steps: `id`, `processId`,
+`status`, `error`, `startedAt` and `startedBy` as above, plus `stepCount` (the number of steps) and `durationMs`
+(the sum of the top-level steps' durations; nested steps are inside their call step).
 
 ## Examples
 

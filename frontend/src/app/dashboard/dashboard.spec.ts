@@ -22,7 +22,8 @@ const RUNS = [
     error: '',
     startedAt: '2026-01-01T00:00:00Z',
     startedBy: 'alice',
-    steps: [],
+    stepCount: 4,
+    durationMs: 12300,
   },
   {
     id: 'r2',
@@ -31,7 +32,8 @@ const RUNS = [
     error: 'x',
     startedAt: '2026-01-01T00:00:00Z',
     startedBy: 'bob',
-    steps: [],
+    stepCount: 0,
+    durationMs: 850,
   },
 ];
 
@@ -161,6 +163,18 @@ describe('Dashboard', () => {
     expect(text.split('carol').length - 1).toBe(1);
     expect(text).toContain('alice');
     expect(text).toContain('bob');
+  });
+
+  it('shows the duration of each recent run from its summary', () => {
+    const fixture = TestBed.createComponent(Dashboard);
+    vi.advanceTimersByTime(0);
+    flushTick(STATS);
+    fixture.detectChanges();
+    const recent = [...fixture.nativeElement.querySelectorAll('section')].at(-1) as HTMLElement;
+    const durations = [...recent.querySelectorAll('tbody tr')].map((r) =>
+      r.querySelectorAll('td')[4].textContent?.trim(),
+    );
+    expect(durations).toEqual(['12.3 s', '850 ms']);
   });
 
   it('shows the error when a run is refused', () => {

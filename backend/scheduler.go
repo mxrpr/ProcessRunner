@@ -11,6 +11,11 @@ import (
 // maxScheduledRun caps a scheduled run, which has no request to end it: the longest a step may take.
 const maxScheduledRun = maxTimeoutSec * time.Second
 
+// maxBackgroundRuns caps the timer and webhook runs in progress, of all processes together, so a burst of
+// webhooks to many processes cannot start runs without limit. Beyond it a webhook gets 429 and a timer
+// firing is skipped. Manual runs are not counted: each holds a request. Tests shrink it.
+var maxBackgroundRuns = 32
+
 // scheduler starts the runs of the processes with a timer start event and timerEnabled="true", and the
 // webhook runs (webhook.go). Each run runs as the user who last saved the process (savedBy), with that
 // user's current role.
@@ -24,6 +29,8 @@ type scheduler struct {
 	timers  map[string]*timer // process id -> its timer, for the processes with a timer start event
 	running map[string]bool   // process ids with a scheduled run in progress
 	hooks   map[string]int    // process id -> its webhook runs in progress
+	bg      int               // timer and webhook runs in progress, at most maxBackgroundRuns
+	pruned  time.Time         // when tick last started prune
 	closed  bool              // run is waiting for the runs to end: no new webhook run
 	gen     int64             // s.procGen the timers were read at
 	loaded  bool
@@ -60,13 +67,23 @@ func (sc *scheduler) run(ctx context.Context) {
 	}
 }
 
-// tick re-reads the processes after a create, save or delete, and starts the runs due at now in the
-// background. A firing is skipped while the previous scheduled run of the process is still running.
+// tick re-reads the processes after a create, save or delete, starts the runs due at now in the
+// background, and once per pruneEvery the deletion of old runs (retention.go). A firing is skipped while
+// the previous scheduled run of the process is still running, and at maxBackgroundRuns timer and webhook
+// runs in progress.
 // Called from one goroutine only (run, or a test).
 func (sc *scheduler) tick(ctx context.Context, now time.Time) {
 	sc.sync(now)
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	if now.Sub(sc.pruned) >= pruneEvery {
+		sc.pruned = now
+		sc.wg.Add(1)
+		go func() { // in the background: a first prune of a large backlog must not hold up the timers
+			defer sc.wg.Done()
+			sc.prune(ctx, now)
+		}()
+	}
 	for id, t := range sc.timers {
 		if t.next.IsZero() || now.Before(t.next) {
 			continue
@@ -80,13 +97,20 @@ func (sc *scheduler) tick(ctx context.Context, now time.Time) {
 			slog.Warn("scheduled run skipped: the previous one is still running", "process", id)
 			continue
 		}
+		if sc.bg >= maxBackgroundRuns {
+			slog.Warn("scheduled run skipped: too many timer and webhook runs are in progress", "process", id,
+				"limit", maxBackgroundRuns)
+			continue
+		}
 		sc.running[id] = true
+		sc.bg++
 		sc.wg.Add(1)
 		go func() {
 			defer sc.wg.Done()
 			sc.fire(ctx, t.p, t.g)
 			sc.mu.Lock()
 			delete(sc.running, id)
+			sc.bg--
 			sc.mu.Unlock()
 		}()
 	}

@@ -1,0 +1,131 @@
+{
+  "ai_prompt": {
+    "inputs": [
+      "system",
+      "prompt"
+    ],
+    "outputs": [
+      "reply"
+    ],
+    "kv": true
+  },
+  "call_process": {
+    "inputs": [],
+    "outputs": [],
+    "extraInputs": true,
+    "extraOutputs": true
+  },
+  "else": {
+    "inputs": [
+      "condition"
+    ],
+    "outputs": [],
+    "raw": "condition"
+  },
+  "for_each": {
+    "inputs": [
+      "items"
+    ],
+    "outputs": [
+      "count"
+    ],
+    "extraInputs": true,
+    "extraOutputs": true,
+    "outputPrefixes": [
+      "collect:"
+    ]
+  },
+  "http_request": {
+    "inputs": [
+      "url",
+      "method",
+      "headers",
+      "body"
+    ],
+    "outputs": [
+      "status",
+      "body"
+    ],
+    "outputPrefixes": [
+      "json:",
+      "header:"
+    ]
+  },
+  "if": {
+    "inputs": [
+      "condition"
+    ],
+    "outputs": [],
+    "raw": "condition"
+  },
+  "receive_mail": {
+    "inputs": [
+      "from",
+      "subject"
+    ],
+    "outputs": [
+      "from",
+      "subject",
+      "body",
+      "date"
+    ]
+  },
+  "run_bash_ps": {
+    "inputs": [
+      "script"
+    ],
+    "outputs": [
+      "stdout",
+      "stderr",
+      "exitCode"
+    ],
+    "raw": "script",
+    "extraInputs": true,
+    "kv": true
+  },
+  "send_mail": {
+    "inputs": [
+      "to",
+      "subject",
+      "body"
+    ],
+    "outputs": [
+      "status"
+    ]
+  },
+  "set_data": {
+    "inputs": [],
+    "outputs": [],
+    "extraInputs": true,
+    "assign": true
+  },
+  "transform": {
+    "inputs": [
+      "value"
+    ],
+    "outputs": [
+      "result"
+    ]
+  },
+  "wait": {
+    "inputs": [
+      "seconds",
+      "until"
+    ],
+    "outputs": [
+      "waitedSec"
+    ]
+  },
+  "webhook_start": {
+    "inputs": [],
+    "outputs": [
+      "body",
+      "method"
+    ],
+    "outputPrefixes": [
+      "json:",
+      "header:",
+      "query:"
+    ]
+  }
+}

@@ -1,4 +1,5 @@
-import { runnerTypeOf } from './runner-types';
+import ioSpecs from './io-specs.json';
+import { RUNNER_TYPES, RunnerTypeDef, runnerTypeOf } from './runner-types';
 
 const bo = ($type: string, attrs: Record<string, string> = {}) => ({
   $type,
@@ -59,5 +60,31 @@ describe('runnerTypeOf', () => {
     expect(runnerTypeOf(bo('bpmn:SequenceFlow'))).toBeUndefined();
     expect(runnerTypeOf(bo('bpmn:Task', { 'runner:kind': 'if' }))).toBeUndefined();
     expect(runnerTypeOf(undefined)).toBeUndefined();
+  });
+});
+
+describe('RUNNER_TYPES', () => {
+  // io-specs.json is the backend's ioSpecs (go test -run TestIoSpecsGolden -update writes it).
+  it('has the parameters and flags of the backend ioSpecs, for the same types', () => {
+    const mapped = (t: RunnerTypeDef) =>
+      t.inputs.length > 0 ||
+      t.outputs.length > 0 ||
+      !!(t.extraInputs || t.extraOutputs || t.kv || t.outputPrefixes || t.assign);
+    const params = Object.fromEntries(
+      RUNNER_TYPES.filter(mapped).map((t) => [
+        t.type,
+        {
+          inputs: t.inputs.map((i) => i.name),
+          outputs: t.outputs,
+          raw: t.inputs.find((i) => i.raw)?.name,
+          extraInputs: t.extraInputs,
+          extraOutputs: t.extraOutputs,
+          kv: t.kv,
+          outputPrefixes: t.outputPrefixes,
+          assign: t.assign,
+        },
+      ]),
+    );
+    expect(params).toEqual(ioSpecs);
   });
 });

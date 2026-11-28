@@ -241,3 +241,38 @@ func TestInitialAdminPasswordReplacesOldFile(t *testing.T) {
 		t.Error("the password in the file does not log in")
 	}
 }
+
+// T-M2: a session ends sessionTTL after the login (401 from then on), and the next login sweeps the expired
+// sessions out of the map.
+func TestSessionExpiry(t *testing.T) {
+	e := newAPI(t)
+	var offset atomic.Int64
+	start := time.Now()
+	e.a.mu.Lock()
+	e.a.now = func() time.Time { return start.Add(time.Duration(offset.Load())) }
+	e.a.mu.Unlock()
+	vi, ed := e.login("vi"), e.login("ed")
+	offset.Store(int64(sessionTTL)) // the last moment of both sessions
+	code, body := e.do(vi, "GET", "/api/me", "")
+	expect(t, "at the end of the session", code, 200, body)
+
+	offset.Store(int64(sessionTTL + time.Second))
+	code, body = e.do(vi, "GET", "/api/me", "")
+	expect(t, "after the end of the session", code, 401, body)
+	e.a.mu.Lock()
+	n := len(e.a.sessions)
+	e.a.mu.Unlock()
+	if n != 1 { // vi's was dropped when it was used; ed's is still in the map
+		t.Errorf("%d sessions before the next login, want 1", n)
+	}
+	root := e.login("root")
+	e.a.mu.Lock()
+	_, edKept := e.a.sessions[ed]
+	n = len(e.a.sessions)
+	e.a.mu.Unlock()
+	if n != 1 || edKept {
+		t.Errorf("after a login: %d sessions (ed's kept: %v), want only the new one", n, edKept)
+	}
+	code, body = e.do(root, "GET", "/api/me", "")
+	expect(t, "new session", code, 200, body)
+}

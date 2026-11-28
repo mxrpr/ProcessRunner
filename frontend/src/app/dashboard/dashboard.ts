@@ -3,8 +3,8 @@ import { Component, computed, inject, signal, WritableSignal } from '@angular/co
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { Router, RouterLink } from '@angular/router';
 import { catchError, EMPTY, exhaustMap, filter, Observable, timeout, timer } from 'rxjs';
-import { ActiveRun, Api, errorText, ProcessSummary, Run, Stats } from '../api';
-import { formatBytes, formatDuration, percent, relativeTime, runDurationMs } from '../format';
+import { ActiveRun, Api, errorText, ProcessSummary, RunSummary, Stats } from '../api';
+import { formatBytes, formatDuration, percent, relativeTime } from '../format';
 
 const REFRESH_MS = 5000;
 /** A request that takes longer is dropped; the next tick tries again. */
@@ -228,7 +228,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
                 }}</a>
               </td>
               <td>{{ r.startedBy }}</td>
-              <td>{{ duration(runMs(r)) }}</td>
+              <td>{{ duration(r.durationMs) }}</td>
             </tr>
           } @empty {
             <tr>
@@ -247,7 +247,7 @@ export class Dashboard {
   stats = signal<Stats | null>(null);
   active = signal<ActiveRun[]>([]);
   processes = signal<ProcessSummary[]>([]);
-  recent = signal<Run[]>([]);
+  recent = signal<RunSummary[]>([]);
   statsError = signal('');
   activeError = signal('');
   processesError = signal('');
@@ -264,7 +264,6 @@ export class Dashboard {
   protected bytes = formatBytes;
   protected duration = formatDuration;
   protected pct = percent;
-  protected runMs = runDurationMs;
   protected parse = Date.parse;
   protected clamp = (n: number) => percent(n, 100);
   protected ago = (iso: string) => relativeTime(iso, this.now());

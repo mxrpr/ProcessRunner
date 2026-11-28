@@ -2,9 +2,12 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // doc wraps process children in BPMN definitions. The runner namespace uses prefix "r"
@@ -125,6 +128,97 @@ func TestParseMapping(t *testing.T) {
 	for _, bad := range []string{"a,", "=a", "a=", "a=b,a=c"} {
 		if _, err := parseMapping(bad); err == nil {
 			t.Errorf("%q: no error", bad)
+		}
+	}
+}
+
+// readEditorBPMN returns testdata/<name>, a process as the editor saves it: bpmn-moddle's toXML (format: true)
+// with assets/runner-moddle.json, the call behind the editor's saveXML.
+func readEditorBPMN(t testing.TB, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// T-M6: the contract between the editor's moddle (runner-moddle.json) and parseBPMN. Each file has the runner
+// attributes and runner:io of several element types, process settings and a comment (text annotation and
+// association, which carry no behaviour); one starts by webhook, the other by timer.
+func TestEditorSavedBPMN(t *testing.T) {
+	g, err := parseBPMN(readEditorBPMN(t, "editor-webhook.bpmn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSettings := map[string]string{"logLevel": "debug", "webhookEnabled": "true", "webhookSecret": "gh-hook"}
+	if !reflect.DeepEqual(g.Settings, wantSettings) || g.Start != "StartEvent_1" || g.Timer != nil {
+		t.Errorf("webhook process: settings %v, start %q, timer %v", g.Settings, g.Start, g.Timer)
+	}
+	compareNodes(t, "webhook", g, map[string]*Node{
+		"StartEvent_1": {ID: "StartEvent_1", Name: "Order in", Type: "webhook_start", Attrs: map[string]string{},
+			Out: []string{"Gateway_1"}, Outputs: []ioOut{{"body", "raw"}, {"json:order.id", "orderId"},
+				{"header:X-Request-Id", "requestId"}, {"query:mode", "mode"}}},
+		// The branches in evaluation order: by runner:order, the default last.
+		"Gateway_1": {ID: "Gateway_1", Name: "Which way", Type: "switch", Attrs: map[string]string{"kind": "switch"},
+			Out: []string{"Activity_script", "Activity_http", "Activity_set"}, Branches: []Branch{
+				{ID: "Flow_4", Name: "count", Target: "Activity_script", Cond: "${mode} == count", Order: 1},
+				{ID: "Flow_2", Name: "fast", Target: "Activity_http", Cond: "${mode} == fast", Order: 2},
+				{ID: "Flow_3", Name: "otherwise", Target: "Activity_set", Default: true}}},
+		"Activity_http": {ID: "Activity_http", Name: "Notify", Type: "http_request", Attrs: map[string]string{"kind": "http",
+			"timeoutSec": "30", "authSecret": "api-token", "authHeader": "Authorization", "authPrefix": "Bearer "},
+			Out: []string{"Event_end"}, Inputs: []ioIn{{"url", "text", "https://api.example.com/orders/${orderId}"},
+				{"method", "text", "POST"}, {"body", "data", "raw"}}, Outputs: []ioOut{{"status", "httpStatus"}, {"json:ok", "ok"}}},
+		"Activity_script": {ID: "Activity_script", Name: "Count", Type: "run_bash_ps", Attrs: map[string]string{"shell": "bash",
+			"timeoutSec": "60"}, Out: []string{"Event_end"}, Inputs: []ioIn{{"script", "text", "echo done=1"}, {"ORDER", "data", "orderId"}},
+			Outputs: []ioOut{{"kv:done", "done"}, {"exitCode", "exit"}}},
+		"Activity_set": {ID: "Activity_set", Name: "Remember", Type: "set_data", Attrs: map[string]string{"kind": "set"},
+			Out: []string{"Event_end"}, Inputs: []ioIn{{"note", "text", "slow ${orderId}"}, {"seen", "calc", "${seen} + 1"}}},
+		"Event_end": {ID: "Event_end", Name: "Done", Type: "stop", Attrs: map[string]string{}},
+	})
+
+	g, err = parseBPMN(readEditorBPMN(t, "editor-timer.bpmn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSettings = map[string]string{"timerEnabled": "true", "aiProvider": "claude", "aiSecret": "claude-key",
+		"smtpHost": "mail.example.com", "smtpPort": "587"}
+	if !reflect.DeepEqual(g.Settings, wantSettings) || g.Start != "StartEvent_1" || g.Timer == nil {
+		t.Errorf("timer process: settings %v, start %q, timer %v", g.Settings, g.Start, g.Timer)
+	}
+	// */10 * * * *: the next firing after 10:03 is 10:10.
+	if next := g.Timer.next(time.Date(2026, 1, 2, 10, 3, 0, 0, time.UTC)); !next.Equal(time.Date(2026, 1, 2, 10, 10, 0, 0, time.UTC)) {
+		t.Errorf("next firing = %v", next)
+	}
+	compareNodes(t, "timer", g, map[string]*Node{
+		"StartEvent_1": {ID: "StartEvent_1", Name: "Every 10 minutes", Type: "start", Attrs: map[string]string{},
+			Out: []string{"Activity_call"}},
+		"Activity_call": {ID: "Activity_call", Name: "Fetch", Type: "call_process", Attrs: map[string]string{"process": "fetch-orders"},
+			Out: []string{"Gateway_if"}, Inputs: []ioIn{{"since", "data", "lastRun"}}, Outputs: []ioOut{{"count", "count"}}},
+		// &#62; is >; Out[0] is the true target, though the flow to the else element comes first.
+		"Gateway_if": {ID: "Gateway_if", Name: "Many?", Type: "if", Attrs: map[string]string{"kind": "if"},
+			Out: []string{"Activity_ai", "Gateway_else"}, Inputs: []ioIn{{"condition", "text", "${count} > 3"}}},
+		"Gateway_else": {ID: "Gateway_else", Type: "else", Attrs: map[string]string{"kind": "else"}, Out: []string{"Activity_transform"}},
+		"Activity_ai": {ID: "Activity_ai", Name: "Summarize", Type: "ai_prompt", Attrs: map[string]string{"kind": "ai", "timeoutSec": "120"},
+			Out: []string{"Activity_mail"}, Inputs: []ioIn{{"system", "text", "Be brief."}, {"prompt", "text", "Summarize ${count} orders"}},
+			Outputs: []ioOut{{"reply", "summary"}, {"kv:*", "*"}}},
+		"Activity_mail": {ID: "Activity_mail", Name: "Mail", Type: "send_mail", Attrs: map[string]string{}, Out: []string{"Event_end"},
+			Inputs:  []ioIn{{"to", "text", "ops@example.com"}, {"subject", "text", "Orders"}, {"body", "data", "summary"}},
+			Outputs: []ioOut{{"status", "mailStatus"}}},
+		"Activity_transform": {ID: "Activity_transform", Name: "Upper", Type: "transform", Attrs: map[string]string{"kind": "transform",
+			"op": "upper"}, Out: []string{"Event_end"}, Inputs: []ioIn{{"value", "data", "count"}}, Outputs: []ioOut{{"result", "loud"}}},
+		"Event_end": {ID: "Event_end", Type: "stop", Attrs: map[string]string{}},
+	})
+}
+
+func compareNodes(t *testing.T, what string, g *Graph, want map[string]*Node) {
+	t.Helper()
+	if len(g.Nodes) != len(want) {
+		t.Errorf("%s: %d nodes, want %d", what, len(g.Nodes), len(want))
+	}
+	for id, w := range want {
+		if got := g.Nodes[id]; !reflect.DeepEqual(got, w) {
+			t.Errorf("%s: node %s =\n%+v\nwant\n%+v", what, id, got, w)
 		}
 	}
 }

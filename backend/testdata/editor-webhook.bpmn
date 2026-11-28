@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:runner="http://bpmn-runner/schema/1.0" id="Definitions_1" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="Process_1" runner:logLevel="debug" runner:webhookEnabled="true" runner:webhookSecret="gh-hook" isExecutable="true">
+    <bpmn:startEvent id="StartEvent_1" name="Order in">
+      <bpmn:extensionElements>
+        <runner:io>
+          <runner:out name="body" key="raw" />
+          <runner:out name="json:order.id" key="orderId" />
+          <runner:out name="header:X-Request-Id" key="requestId" />
+          <runner:out name="query:mode" key="mode" />
+        </runner:io>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>Flow_1</bpmn:outgoing>
+      <bpmn:messageEventDefinition id="MessageEventDefinition_1" />
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="Gateway_1" runner:kind="switch" name="Which way" default="Flow_3">
+      <bpmn:incoming>Flow_1</bpmn:incoming>
+      <bpmn:outgoing>Flow_2</bpmn:outgoing>
+      <bpmn:outgoing>Flow_3</bpmn:outgoing>
+      <bpmn:outgoing>Flow_4</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="Activity_http" runner:kind="http" runner:timeoutSec="30" runner:authSecret="api-token" runner:authHeader="Authorization" runner:authPrefix="Bearer " name="Notify">
+      <bpmn:extensionElements>
+        <runner:io>
+          <runner:in name="url" source="text" value="https://api.example.com/orders/${orderId}" />
+          <runner:in name="method" source="text" value="POST" />
+          <runner:in name="body" source="data" value="raw" />
+          <runner:out name="status" key="httpStatus" />
+          <runner:out name="json:ok" key="ok" />
+        </runner:io>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_2</bpmn:incoming>
+      <bpmn:outgoing>Flow_5</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:scriptTask id="Activity_script" runner:shell="bash" runner:timeoutSec="60" name="Count">
+      <bpmn:extensionElements>
+        <runner:io>
+          <runner:in name="script" source="text" value="echo done=1" />
+          <runner:in name="ORDER" source="data" value="orderId" />
+          <runner:out name="kv:done" key="done" />
+          <runner:out name="exitCode" key="exit" />
+        </runner:io>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_4</bpmn:incoming>
+      <bpmn:outgoing>Flow_6</bpmn:outgoing>
+    </bpmn:scriptTask>
+    <bpmn:serviceTask id="Activity_set" runner:kind="set" name="Remember">
+      <bpmn:extensionElements>
+        <runner:io>
+          <runner:in name="note" source="text" value="slow ${orderId}" />
+          <runner:in name="seen" source="calc" value="${seen} + 1" />
+        </runner:io>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_3</bpmn:incoming>
+      <bpmn:outgoing>Flow_7</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="Event_end" name="Done">
+      <bpmn:incoming>Flow_5</bpmn:incoming>
+      <bpmn:incoming>Flow_6</bpmn:incoming>
+      <bpmn:incoming>Flow_7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="Flow_1" sourceRef="StartEvent_1" targetRef="Gateway_1" />
+    <bpmn:sequenceFlow id="Flow_2" runner:condition="${mode} == fast" runner:order="2" name="fast" sourceRef="Gateway_1" targetRef="Activity_http" />
+    <bpmn:sequenceFlow id="Flow_3" name="otherwise" sourceRef="Gateway_1" targetRef="Activity_set" />
+    <bpmn:sequenceFlow id="Flow_4" runner:condition="${mode} == count" runner:order="1" name="count" sourceRef="Gateway_1" targetRef="Activity_script" />
+    <bpmn:sequenceFlow id="Flow_5" sourceRef="Activity_http" targetRef="Event_end" />
+    <bpmn:sequenceFlow id="Flow_6" sourceRef="Activity_script" targetRef="Event_end" />
+    <bpmn:sequenceFlow id="Flow_7" sourceRef="Activity_set" targetRef="Event_end" />
+    <bpmn:textAnnotation id="TextAnnotation_1">
+      <bpmn:text>GitHub sends the order here</bpmn:text>
+    </bpmn:textAnnotation>
+    <bpmn:association id="Association_1" associationDirection="None" sourceRef="StartEvent_1" targetRef="TextAnnotation_1" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="Process_1">
+      <bpmndi:BPMNShape id="StartEvent_1_di" bpmnElement="StartEvent_1">
+        <dc:Bounds x="152" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Gateway_1_di" bpmnElement="Gateway_1" isMarkerVisible="true">
+        <dc:Bounds x="245" y="95" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Activity_http_di" bpmnElement="Activity_http">
+        <dc:Bounds x="350" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Activity_script_di" bpmnElement="Activity_script">
+        <dc:Bounds x="350" y="200" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Activity_set_di" bpmnElement="Activity_set">
+        <dc:Bounds x="350" y="320" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Event_end_di" bpmnElement="Event_end">
+        <dc:Bounds x="512" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="TextAnnotation_1_di" bpmnElement="TextAnnotation_1">
+        <dc:Bounds x="150" y="20" width="180" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Flow_1_di" bpmnElement="Flow_1">
+        <di:waypoint x="188" y="120" />
+        <di:waypoint x="245" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_2_di" bpmnElement="Flow_2">
+        <di:waypoint x="295" y="120" />
+        <di:waypoint x="350" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_3_di" bpmnElement="Flow_3">
+        <di:waypoint x="270" y="145" />
+        <di:waypoint x="270" y="360" />
+        <di:waypoint x="350" y="360" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_4_di" bpmnElement="Flow_4">
+        <di:waypoint x="270" y="145" />
+        <di:waypoint x="270" y="240" />
+        <di:waypoint x="350" y="240" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_5_di" bpmnElement="Flow_5">
+        <di:waypoint x="450" y="120" />
+        <di:waypoint x="512" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_6_di" bpmnElement="Flow_6">
+        <di:waypoint x="450" y="240" />
+        <di:waypoint x="530" y="240" />
+        <di:waypoint x="530" y="138" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_7_di" bpmnElement="Flow_7">
+        <di:waypoint x="450" y="360" />
+        <di:waypoint x="530" y="360" />
+        <di:waypoint x="530" y="138" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Association_1_di" bpmnElement="Association_1">
+        <di:waypoint x="170" y="102" />
+        <di:waypoint x="190" y="50" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"flag"
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -291,5 +295,50 @@ func TestScriptEnvInputOverridesData(t *testing.T) {
 	}
 	if want := map[string]bool{"RUNNER_A_B=input": true, "RUNNER_C=3": true}; !reflect.DeepEqual(got, want) {
 		t.Errorf("env = %v, want %v", got, want)
+	}
+}
+
+var update = flag.Bool("update", false, "rewrite the golden files (go test -run TestIoSpecsGolden -update)")
+
+// ioSpecsFile is ioSpecs as JSON for the editor: runner-types.spec.ts checks RUNNER_TYPES against it.
+const ioSpecsFile = "../frontend/src/app/editor/io-specs.json"
+
+// ioSpecJSON is the part of an ioSpec that RUNNER_TYPES also has, with its names. lines has no counterpart
+// there: the editor shows the headers input like any other.
+type ioSpecJSON struct {
+	Inputs         []string `json:"inputs"`
+	Outputs        []string `json:"outputs"`
+	Raw            string   `json:"raw,omitempty"`
+	ExtraInputs    bool     `json:"extraInputs,omitempty"`
+	ExtraOutputs   bool     `json:"extraOutputs,omitempty"`
+	KV             bool     `json:"kv,omitempty"`
+	OutputPrefixes []string `json:"outputPrefixes,omitempty"`
+	Assign         bool     `json:"assign,omitempty"`
+}
+
+// A-M3: io-specs.json is ioSpecs as it is now, so the frontend spec that compares RUNNER_TYPES with it
+// compares with the backend.
+func TestIoSpecsGolden(t *testing.T) {
+	m := map[string]ioSpecJSON{}
+	for typ, sp := range ioSpecs {
+		m[typ] = ioSpecJSON{Inputs: append([]string{}, sp.in...), Outputs: append([]string{}, sp.out...), Raw: sp.raw,
+			ExtraInputs: sp.extraIn, ExtraOutputs: sp.extraOut, KV: sp.kv, OutputPrefixes: sp.outPrefixes, Assign: sp.assign}
+	}
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = append(b, '\n')
+	if *update {
+		if err := os.WriteFile(ioSpecsFile, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := os.ReadFile(ioSpecsFile)
+	if err != nil {
+		t.Fatalf("%v (create it with go test -run TestIoSpecsGolden -update)", err)
+	}
+	if !bytes.Equal(got, b) {
+		t.Errorf("%s differs from ioSpecs: run go test -run TestIoSpecsGolden -update, then the frontend tests", ioSpecsFile)
 	}
 }

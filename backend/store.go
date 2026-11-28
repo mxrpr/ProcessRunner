@@ -736,35 +736,50 @@ func (s *Store) GetRun(id string) (*Run, error) {
 	return &r, nil
 }
 
+// RunSummary is a run as the run lists show it: without its steps, which may hold megabytes of inputs and
+// outputs. GET /api/runs/{id} returns the whole run.
+type RunSummary struct {
+	ID         string `json:"id"`
+	ProcessID  string `json:"processId"`
+	Status     string `json:"status"`
+	Error      string `json:"error"`
+	StartedAt  string `json:"startedAt"` // RFC 3339, as the run JSON has it
+	StartedBy  string `json:"startedBy"`
+	StepCount  int    `json:"stepCount"`
+	DurationMs int64  `json:"durationMs"` // the sum of the top-level steps, see runRow
+}
+
 // ListRuns returns the newest maxRunsListed runs of one process, or with processID "" the newest
-// maxAllRunsListed runs of all processes, newest first.
-func (s *Store) ListRuns(processID string) ([]*Run, error) {
-	q, args := `SELECT run FROM runs ORDER BY id DESC LIMIT ?`, []any{maxAllRunsListed}
+// maxAllRunsListed runs of all processes, newest first. SQLite reads error, startedBy and the step count from
+// the run JSON, so Go decodes none of it.
+// shortcut: SQLite still parses the JSON of each listed run (about 0.5 ms per MB, BenchmarkListRuns); store these in
+// columns if runs get much larger.
+func (s *Store) ListRuns(processID string) ([]RunSummary, error) {
+	// coalesce: runs imported from the JSON files may lack a field.
+	const cols = `SELECT id, process_id, status, started_at, duration_ms, coalesce(json_extract(run, '$.error'), ''),
+		coalesce(json_extract(run, '$.startedBy'), ''), coalesce(json_array_length(run, '$.steps'), 0) FROM runs`
+	q, args := cols+` ORDER BY id DESC LIMIT ?`, []any{maxAllRunsListed}
 	if processID != "" {
-		q, args = `SELECT run FROM runs WHERE process_id = ? ORDER BY id DESC LIMIT ?`, []any{processID, maxRunsListed}
+		q, args = cols+` WHERE process_id = ? ORDER BY id DESC LIMIT ?`, []any{processID, maxRunsListed}
 	}
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	list := []*Run{}
+	list := []RunSummary{}
 	for rows.Next() {
-		var b []byte
-		if err := rows.Scan(&b); err != nil {
+		var r RunSummary
+		if err := rows.Scan(&r.ID, &r.ProcessID, &r.Status, &r.StartedAt, &r.DurationMs, &r.Error, &r.StartedBy, &r.StepCount); err != nil {
 			return nil, err
-		}
-		r := &Run{}
-		if err := json.Unmarshal(b, r); err != nil {
-			return nil, fmt.Errorf("run row: %w", err)
 		}
 		list = append(list, r)
 	}
 	return list, rows.Err()
 }
 
-// RunSummary is the last run of a process in the process list.
-type RunSummary struct {
+// LastRun is the last run of a process in the process list.
+type LastRun struct {
 	ID        string    `json:"id"`
 	Status    string    `json:"status"`
 	StartedAt time.Time `json:"startedAt"`
@@ -772,7 +787,7 @@ type RunSummary struct {
 
 // LastRuns returns the newest run of every live process that has one, by process id.
 // The subquery reads one entry of the runs_summary index per process, not the runs.
-func (s *Store) LastRuns() (map[string]*RunSummary, error) {
+func (s *Store) LastRuns() (map[string]*LastRun, error) {
 	rows, err := s.db.Query(`SELECT p.id, r.id, r.status, r.started_at FROM processes p
 		JOIN runs r ON r.id = (SELECT id FROM runs WHERE process_id = p.id ORDER BY id DESC LIMIT 1)
 		WHERE p.deleted_at IS NULL`)
@@ -780,10 +795,10 @@ func (s *Store) LastRuns() (map[string]*RunSummary, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	last := map[string]*RunSummary{}
+	last := map[string]*LastRun{}
 	for rows.Next() {
 		var pid, at string
-		r := &RunSummary{}
+		r := &LastRun{}
 		if err := rows.Scan(&pid, &r.ID, &r.Status, &at); err != nil {
 			return nil, err
 		}

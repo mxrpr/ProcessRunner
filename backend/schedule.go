@@ -86,6 +86,9 @@ func parseCronField(f string, lo, hi int) (uint64, error) {
 			if step, err = strconv.Atoi(stepText); err != nil || step < 1 {
 				return 0, fmt.Errorf("step %q must be a whole number from 1", stepText)
 			}
+			// A step past hi matches only the first value anyway; one near MaxInt would overflow v below
+			// into a negative shift.
+			step = min(step, hi+1)
 		}
 		first, last := lo, hi
 		if rng != "*" {

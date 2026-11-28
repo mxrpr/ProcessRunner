@@ -250,7 +250,8 @@ func TestAPIProcessLog(t *testing.T) {
 	}
 }
 
-// A deleted process keeps its log files, but its log can neither be read nor written until it is undeleted.
+// A deleted process keeps its log files, but its log can neither be read nor written by a new run until it is
+// undeleted.
 func TestDeleteProcessKeepsLog(t *testing.T) {
 	e := newAPI(t)
 	root, ed := e.login("root"), e.login("ed")
@@ -265,9 +266,10 @@ func TestDeleteProcessKeepsLog(t *testing.T) {
 	expect(t, "delete", code, 204, body)
 	code, body = e.do(ed, "GET", "/api/processes/"+p.ID+"/log", "")
 	expect(t, "log of a deleted process", code, 404, body)
-	// A run still going cannot write to it.
-	if err := e.s.appendLog(p.ID, []byte("late\n")); err != ErrNotFound {
-		t.Errorf("append after delete: %v", err)
+	// A run that starts now writes nothing to it (P-M3: the process is looked up once, for the logger).
+	processLogger(e.s, p.ID, "late", nil).Info("late")
+	if err := e.s.appendLog("../x", []byte("late\n")); err != ErrNotFound {
+		t.Errorf("append with an invalid id: %v, want ErrNotFound", err)
 	}
 	if got := readLog(t, e.s, p.ID); got != before || before == "" {
 		t.Errorf("log after delete = %q, want %q", got, before)
@@ -299,5 +301,35 @@ func TestSystemLogRequests(t *testing.T) {
 		if strings.Contains(l, "path=/api/me ") && !strings.HasSuffix(l, " user=vi") {
 			t.Errorf("request line lacks the user: %s", l)
 		}
+	}
+}
+
+// P-M3: LogTail reads the end of a large log: lines across the first chunk of tailChunk bytes, without a line
+// still being written, and the whole file when it has fewer lines than asked for.
+func TestLogTailOfLargeFile(t *testing.T) {
+	s := newStore(t, nil)
+	var b strings.Builder
+	for i := range 250000 { // 20 bytes a line: about 5 MB
+		fmt.Fprintf(&b, "line %014d\n", i)
+	}
+	b.WriteString("half a li") // being appended: no newline yet
+	if err := os.WriteFile(filepath.Join(s.dir, "logs", "p1.log"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for n, want := range map[int][2]string{
+		1:    {"line 00000000249999", "line 00000000249999"},
+		3276: {"line 00000000246724", "line 00000000249999"}, // 65520 bytes: just inside the first chunk
+		5000: {"line 00000000245000", "line 00000000249999"}, // past the first chunk
+	} {
+		lines, err := s.LogTail("p1", n)
+		if err != nil || len(lines) != n || lines[0] != want[0] || lines[n-1] != want[1] {
+			t.Errorf("%d lines: got %d (%v), want %q to %q", n, len(lines), err, want[0], want[1])
+		}
+	}
+	if err := os.WriteFile(filepath.Join(s.dir, "logs", "p1.log"), []byte("a\nb\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if lines, err := s.LogTail("p1", 5); err != nil || strings.Join(lines, ",") != "a,b" {
+		t.Errorf("short log: %q (%v)", lines, err)
 	}
 }

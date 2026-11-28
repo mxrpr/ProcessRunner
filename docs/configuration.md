@@ -206,7 +206,8 @@ server user and could read the key file, as noted there.
 ## Settings
 
 Admin only. **Settings** in the sidebar holds the defaults of all processes, in the same fields as the process
-settings: **SMTP**, **IMAP**, **AI** and **Process log**, plus the **Server log** level. **Save** stores all
+settings: **SMTP**, **IMAP**, **AI** and **Process log**, plus the **Server log** level, the
+[Outbound allow-list](#outbound-allow-list) and the [Retention](#retention) of runs. **Save** stores all
 of them; the **History** below lists every change (when, who, setting, old → new).
 
 A process overrides them per group, and a group is never mixed:
@@ -254,6 +255,17 @@ the AI base URL of the global settings to the list when they are, or resolve to,
 which ones (the history shows `outbound seed`). A host that cannot be resolved at that start is not added and
 is named in a warning. Hosts in **process settings** and `http_request` URLs are not added: such a run fails
 with the error above until an admin adds the host. This happens once; an entry you remove stays removed.
+
+### Retention
+
+**Settings → Retention → Delete runs and process logs older than** (`runRetentionDays`, 0 to 36500 days) is
+empty by default, which keeps everything forever: nothing is deleted until an admin sets it. With a value, the
+server deletes about once an hour (and once soon after each start) the runs that started more than that many
+days ago, 500 per database statement so that other requests are served in between. Runs still `running` are
+never deleted. It also deletes the process log files (`DATA_DIR/logs/<id>.log` and `.log.1`) that have not been
+written to within the window. Deleted runs are gone for good (`secure_delete` overwrites them in the file);
+backups keep theirs. The count is in the server log (`retention: deleted old runs and process logs`). Process
+versions and the settings history are kept forever.
 
 ## Secrets
 
@@ -402,7 +414,8 @@ or imported timer process does not start by itself). The Processes page and the 
 
 **How runs start:** the server checks once a second. A process is read again within a second after it is saved
 or deleted; when it changed, its next run counts from then. A firing is skipped (warning in the server log) while
-the previous scheduled run of the same process is still running. Firings missed while the server was down are
+the previous scheduled run of the same process is still running, and while 32 timer and webhook runs of all
+processes are in progress. Firings missed while the server was down are
 not made up. A scheduled run runs in the background with `startedBy` = `scheduler:<username>`, is listed
 under Running processes and in the runs like any other run, and is stopped after 1 hour or when the server shuts
 down.
@@ -484,8 +497,17 @@ user who created the URL. A user name that was deleted and created again is a ne
 account created, and those of processes it saved last, answer 403 until an admin or editor saves the process
 or clicks **New URL** again.
 
-**Limits:** at most 4 webhook runs of one process at a time; a request beyond that gets 429 and is not queued,
-so the sender has to send it again. A run is stopped after 1 hour or when the server shuts down. Runs that
+**Limits:** at most 4 webhook runs of one process at a time, and at most 32 timer and webhook runs of all
+processes together (a timer firing beyond that is skipped). A request beyond either limit gets 429 (the
+`error` says which) and is not queued: nothing runs, so the sender has to send it again. A run is stopped after
+1 hour or when the server shuts down.
+
+**What a sender must do on 429** (and on 503 during a restart): send the same request again later, with a
+growing wait (for example 10 s, 30 s, 1 min, 5 min), and give up or alert after a few tries. A sender that only
+fires once loses the event. **GitHub does not retry a failed delivery by itself**: find it under the repository's
+**Settings → Webhooks → Recent Deliveries** and click **Redeliver** (or use the REST API's redelivery endpoint
+from a job). Keep in mind that a delivery sent again starts a run again: make the process safe to run twice for
+the same event if the sender may repeat one that was accepted (202). Runs that
 overlap work on the same process data: each sees its own request's values, but the stored data ends up with
 the last value written per key.
 
@@ -514,4 +536,5 @@ the last value written per key.
 - **Process log:** **Process log** on the **Settings** page (for all processes) and in the **Process settings**
   (for one) has **Write the process log** (`true` by default) and **Level** (`info` by default; `debug` adds
   every step's inputs and outputs). View it in the editor's **Log** tab. The files are
-  `DATA_DIR/logs/<processId>.log`, rotated at 5 MiB.
+  `DATA_DIR/logs/<processId>.log`, rotated at 5 MiB; with [Retention](#retention) set, a file not written to
+  within the window is deleted.

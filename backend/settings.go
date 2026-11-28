@@ -42,13 +42,13 @@ var settingGroups = []settingGroup{
 var logSettings = []string{"logEnabled", "logLevel"}
 
 // globalSettings are the keys of the settings table: the process settings that have a global default,
-// and the global-only serverLogLevel and outboundAllow (outbound.go). A process cannot set outboundAllow:
-// resolveSettings does not pass it on, and outboundDial reads the global settings.
+// and the global-only serverLogLevel, outboundAllow (outbound.go) and runRetentionDays (retention.go). A
+// process cannot set outboundAllow: resolveSettings does not pass it on, and outboundDial reads the global settings.
 var globalSettings = []string{
 	"smtpHost", "smtpPort", "smtpUser", "smtpSecret", "smtpFrom", "smtpTLS",
 	"imapHost", "imapPort", "imapUser", "imapSecret", "imapTLS",
 	"aiProvider", "aiModel", "aiBaseURL", "aiSecret", "aiFallback",
-	"logEnabled", "logLevel", "serverLogLevel", "outboundAllow",
+	"logEnabled", "logLevel", "serverLogLevel", "outboundAllow", "runRetentionDays",
 }
 
 // serverLevel is the level of the server log; the setting serverLogLevel changes it while the server runs.
@@ -91,6 +91,9 @@ func checkGlobalSettings(m map[string]string) error {
 	}
 	if _, err := parseAllow(m["outboundAllow"]); err != nil {
 		return fmt.Errorf("outboundAllow: %w", err)
+	}
+	if err := checkInt(m, "runRetentionDays", 0, maxRetentionDays); err != nil {
+		return err
 	}
 	return checkSettings(m)
 }

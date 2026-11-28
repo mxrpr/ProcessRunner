@@ -30,6 +30,12 @@ SECRET_KEY example, new screenshots).
 - **CI** (GitHub Actions: gofmt, vet, race tests, govulncheck, frontend tests and build, npm audit, docker build)
   and Dependabot.
 - **`scripts/backup.sh`:** online SQLite backup with an integrity check, a logs archive and retention.
+- **Run retention:** the admin setting **Settings → Retention** (`runRetentionDays`) deletes runs and process log
+  files older than that many days, about once an hour, 500 runs per statement; runs still running are kept.
+  Unset by default: nothing is deleted until it is set. See [Retention](docs/configuration.md#retention).
+- **Background run limit:** at most 32 timer and webhook runs of all processes at a time; a webhook beyond it gets
+  429, a timer firing is skipped with a warning. The [Webhooks](docs/configuration.md#webhooks) section says what a
+  sender must do on 429 (GitHub does not retry by itself).
 
 ### Changed
 
@@ -48,6 +54,13 @@ SECRET_KEY example, new screenshots).
 - **`start.sh`:** rebuilds the UI when a file in `frontend/src`, `frontend/angular.json` or
   `frontend/package-lock.json` is newer than the build; keeps `server.log` at mode 0600 (also the old ones) and
   moves it to `server.log.1` (keeping `.1` to `.3`) when it is over 10 MB at a start.
+- **`GET /api/runs`:** returns a summary of each run (`id`, `processId`, `status`, `error`, `startedAt`,
+  `startedBy`, `stepCount`, `durationMs`) instead of the whole run with its steps; `GET /api/runs/{id}` still
+  has the steps. A client that read `steps` from the list must read the run.
+- **Process log:** a run writes its log lines without a database query per line; a run that was running when its
+  process was deleted keeps writing to the (kept) log until it ends. The log view reads only the end of the file.
+- **Timer schedules:** a cron step larger than the field (such as `1/9223372036854775807`) no longer crashes the
+  parser; it matches only the first value, as `*/60` does.
 - **Go 1.27** (go.mod `go 1.27.0`, toolchain `go1.27.4`; Docker `golang:1.27`); `golang.org/x/crypto` v0.59.0,
   `modernc.org/sqlite` v1.63.0.
 

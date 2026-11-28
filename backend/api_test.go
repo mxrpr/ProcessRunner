@@ -3,11 +3,13 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -193,12 +195,25 @@ func TestAPIRoles(t *testing.T) {
 	if code != 200 || body != `{"hello":"world"}`+"\n" {
 		t.Errorf("data: %d %s", code, body)
 	}
+	// P-M2: the list has the summary of each run, without its steps; the run itself has them.
 	code, body = e.do(vi, "GET", "/api/runs?process="+p.ID, "")
-	if code != 200 || !strings.Contains(body, `"id":"`+run.ID+`"`) {
-		t.Errorf("runs list: %d %s", code, body)
+	var list []map[string]any
+	if err := json.Unmarshal([]byte(body), &list); code != 200 || err != nil || len(list) != 1 {
+		t.Fatalf("runs list: %d %s (%v)", code, body, err)
+	}
+	if keys := slices.Sorted(maps.Keys(list[0])); !slices.Equal(keys, []string{"durationMs", "error", "id", "processId",
+		"startedAt", "startedBy", "status", "stepCount"}) {
+		t.Errorf("fields of a listed run = %v", keys)
+	}
+	r := list[0]
+	if r["id"] != run.ID || r["processId"] != p.ID || r["status"] != "ok" || r["error"] != "" || r["startedBy"] != "root" || r["stepCount"] != 3.0 {
+		t.Errorf("listed run = %v", r)
 	}
 	code, body = e.do(vi, "GET", "/api/runs/"+run.ID, "")
-	expect(t, "get run", code, 200, body)
+	var got Run
+	if err := json.Unmarshal([]byte(body), &got); code != 200 || err != nil || len(got.Steps) != 3 || got.Steps[1].Outputs["hello"] != "world" {
+		t.Errorf("get run: %d %s (%v)", code, body, err)
+	}
 
 	code, body = e.do(vi, "GET", "/api/users", "")
 	expect(t, "viewer users", code, 403, body)
@@ -527,7 +542,7 @@ func checkStoredWhileRunning(t *testing.T, e *apiEnv, cookie, pid, id string) {
 	if err := json.Unmarshal([]byte(body), &list); err != nil || len(list) != 1 || list[0].Status != "running" {
 		t.Errorf("runs while running: %s", body)
 	}
-	var procs []struct{ LastRun RunSummary }
+	var procs []struct{ LastRun LastRun }
 	_, body = e.do(cookie, "GET", "/api/processes", "")
 	if err := json.Unmarshal([]byte(body), &procs); err != nil || len(procs) != 1 || procs[0].LastRun.Status != "running" {
 		t.Errorf("process list while running: %s", body)

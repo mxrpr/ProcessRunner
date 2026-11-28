@@ -50,6 +50,7 @@ type Auth struct {
 	users    map[string]User
 	sessions map[string]session
 	logins   loginLimiter
+	now      func() time.Time // time.Now; read and set under mu (tests set it to expire sessions)
 }
 
 // bcryptSem caps the password checks of logins running at once at half the CPUs, so a flood of logins
@@ -146,7 +147,7 @@ func NewAuth(s *Store) (*Auth, error) {
 		return nil, err
 	}
 	a := &Auth{store: s, users: map[string]User{}, sessions: map[string]session{},
-		logins: loginLimiter{m: map[string]loginCount{}, now: time.Now}}
+		logins: loginLimiter{m: map[string]loginCount{}, now: time.Now}, now: time.Now}
 	for _, u := range list {
 		a.users[u.Username] = u
 	}
@@ -358,9 +359,9 @@ func (a *Auth) Login(name, password string) (string, User, bool) {
 		return "", User{}, false
 	}
 	token := rand.Text() + rand.Text() // 2 x 128 bits from crypto/rand
-	now := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := a.now()
 	for t, s := range a.sessions { // sweep expired sessions so the map stays bounded
 		if now.After(s.expires) {
 			delete(a.sessions, t)
@@ -382,7 +383,7 @@ func (a *Auth) userFor(token string) (User, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s, ok := a.sessions[token]
-	if !ok || time.Now().After(s.expires) {
+	if !ok || a.now().After(s.expires) {
 		delete(a.sessions, token)
 		return User{}, false
 	}

@@ -18,8 +18,8 @@ import (
 const (
 	hookPath    = "/api/hooks/"
 	maxHookBody = 1 << 20 // bytes of a webhook request body; json: outputs see all of it, body keeps maxOutput
-	// shortcut: at most 4 webhook runs of one process at a time and no queue (the caller gets 429 and
-	// retries); add a queue when callers cannot retry.
+	// shortcut: at most 4 webhook runs of one process at a time, and maxBackgroundRuns in all, and no queue
+	// (the caller gets 429 and retries, docs/configuration.md "Webhooks"); add a queue when callers cannot retry.
 	maxHookRuns = 4
 	// webhookSecretHost is the host a secret must be bound to before webhookSecret may name it. The secret
 	// is not sent anywhere, but a process that could name any secret would let an editor test guesses of,
@@ -178,10 +178,10 @@ func (h *api) hook(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusForbidden, "the user who created the webhook URL may not run this process")
 		return
 	}
-	id, status := h.sched.startHook(p, g, admin, hookValues(g.Nodes[g.Start], r, body))
+	id, status, msg := h.sched.startHook(p, g, admin, hookValues(g.Nodes[g.Start], r, body))
 	switch status {
 	case http.StatusTooManyRequests:
-		fail(status, "too many webhook runs of this process are in progress; try again later")
+		fail(status, msg)
 	case http.StatusServiceUnavailable:
 		fail(status, "the server is shutting down")
 	default:
@@ -231,17 +231,22 @@ func hookValues(n *Node, r *http.Request, body []byte) map[string]string {
 
 // startHook starts a webhook run of p (version g) in the background, as the user who last saved it (admin
 // is that user's role now), with the results start of its webhook start, and returns the run id and 202.
-// At maxHookRuns runs of p in progress it starts nothing and returns 429, during shutdown 503.
-func (sc *scheduler) startHook(p Process, g *Graph, admin bool, start map[string]string) (string, int) {
+// At maxHookRuns runs of p or maxBackgroundRuns runs in all in progress it starts nothing and returns 429
+// with the reason, during shutdown 503.
+func (sc *scheduler) startHook(p Process, g *Graph, admin bool, start map[string]string) (string, int, string) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if sc.closed {
-		return "", http.StatusServiceUnavailable
+		return "", http.StatusServiceUnavailable, ""
 	}
 	if sc.hooks[p.ID] >= maxHookRuns {
-		return "", http.StatusTooManyRequests
+		return "", http.StatusTooManyRequests, "too many webhook runs of this process are in progress; try again later"
+	}
+	if sc.bg >= maxBackgroundRuns {
+		return "", http.StatusTooManyRequests, "too many timer and webhook runs are in progress; try again later"
 	}
 	sc.hooks[p.ID]++
+	sc.bg++
 	sc.wg.Add(1)
 	id := NewRunID()
 	go func() {
@@ -256,7 +261,8 @@ func (sc *scheduler) startHook(p Process, g *Graph, admin bool, start map[string
 		if sc.hooks[p.ID]--; sc.hooks[p.ID] == 0 {
 			delete(sc.hooks, p.ID)
 		}
+		sc.bg--
 		sc.mu.Unlock()
 	}()
-	return id, http.StatusAccepted
+	return id, http.StatusAccepted, ""
 }

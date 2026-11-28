@@ -25,15 +25,15 @@ func TestAdminRightsStopAtNonAdminCallee(t *testing.T) {
 		flow("start", "c"), flow("c", "stop"))
 	e.save(ed, b, callS)
 
-	manual := func() *Run {
+	manual := func() RunSummary {
 		t.Helper()
 		code, body := e.do(root, "POST", "/api/processes/"+timed+"/run", "")
 		expect(t, "admin runs the process by hand", code, 200, body)
-		var run Run
+		var run RunSummary // the fields the run lists have
 		if err := json.Unmarshal([]byte(body), &run); err != nil {
 			t.Fatal(err)
 		}
-		return &run
+		return run
 	}
 	t0 := time.Now()
 	e.sched.tick(context.Background(), t0)
@@ -41,7 +41,7 @@ func TestAdminRightsStopAtNonAdminCallee(t *testing.T) {
 	code, body := e.post(hookPath, "")
 	expect(t, "webhook", code, 202, body)
 	want := `process ` + b + ` reaches one and it was last saved by "ed", who is not an admin`
-	for name, run := range map[string]*Run{"timer": e.runsOf(timed)[0], "webhook": e.runsOf(hooked)[0], "manual": manual()} {
+	for name, run := range map[string]RunSummary{"timer": e.runsOf(timed)[0], "webhook": e.runsOf(hooked)[0], "manual": manual()} {
 		if run.Status != "failed" || !strings.Contains(run.Error, want) {
 			t.Errorf("%s run = %s %q, want failed with %q", name, run.Status, run.Error, want)
 		}

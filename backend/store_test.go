@@ -70,20 +70,22 @@ func checkImported(t *testing.T, s *Store, dataBB map[string]string) {
 		t.Errorf("%d data rows of a process that does not exist", n)
 	}
 	runs, err := s.ListRuns("")
-	if err != nil || len(runs) != 2 || runs[0].ID != "1700000001-b" || runs[1].ID != "1700000000-a" {
-		t.Fatalf("runs = %+v (%v)", runs, err)
+	wantRuns := []RunSummary{
+		{ID: "1700000001-b", ProcessID: "bb", Status: "failed", Error: "boom", StartedAt: "2024-05-02T11:00:00Z", StartedBy: "bob"},
+		// c1/start is inside c1, so the duration is 100 + 5.
+		{ID: "1700000000-a", ProcessID: "aa", Status: "ok", StartedAt: "2024-05-01T10:00:00+02:00", StartedBy: "ann", StepCount: 3, DurationMs: 105},
 	}
-	if r := runs[0]; r.ProcessID != "bb" || r.Status != "failed" || r.Error != "boom" || r.StartedBy != "bob" {
-		t.Errorf("run b = %+v", r)
+	if err != nil || !reflect.DeepEqual(runs, wantRuns) {
+		t.Fatalf("runs = %+v (%v), want %+v", runs, err, wantRuns)
 	}
-	if r := runs[1]; len(r.Steps) != 3 || r.Steps[1].NodeID != "c1/start" || r.Steps[1].DurationMs != 60 {
-		t.Errorf("steps of run a = %+v", r.Steps)
+	if r, err := s.GetRun("1700000000-a"); err != nil || len(r.Steps) != 3 || r.Steps[1].NodeID != "c1/start" || r.Steps[1].DurationMs != 60 {
+		t.Errorf("run a = %+v (%v)", r, err)
 	}
 	last, err := s.LastRuns()
 	if err != nil || len(last) != 2 {
 		t.Fatalf("last runs = %+v (%v)", last, err)
 	}
-	for pid, want := range map[string]RunSummary{
+	for pid, want := range map[string]LastRun{
 		"aa": {ID: "1700000000-a", Status: "ok", StartedAt: time.Date(2024, 5, 1, 8, 0, 0, 0, time.UTC)},
 		"bb": {ID: "1700000001-b", Status: "failed", StartedAt: time.Date(2024, 5, 2, 11, 0, 0, 0, time.UTC)},
 	} {
@@ -586,5 +588,45 @@ func TestMigrateKeepsAnExistingCopy(t *testing.T) {
 	}
 	if b, err := os.ReadFile(path + ".pre-v4"); err != nil || string(b) != "earlier copy" {
 		t.Errorf("copy = %q (%v), want it kept", b, err)
+	}
+}
+
+// BenchmarkListRuns measures one poll of each run list (GET /api/runs and GET /api/runs?process=) on 2000
+// runs of 2 processes, each run with 20 steps of 4 KiB output (P-M2).
+func BenchmarkListRuns(b *testing.B) {
+	s, err := NewStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	out := map[string]string{"body": strings.Repeat("x", 4<<10)}
+	steps := make([]Step, 20)
+	for i := range steps {
+		steps[i] = Step{NodeID: fmt.Sprint("n", i), Outputs: out, DurationMs: 5}
+	}
+	err = inTx(s.db, func(tx *sql.Tx) error {
+		for i := range 2000 {
+			r := &Run{ID: fmt.Sprintf("%019d-%04x", i, i), ProcessID: []string{"pa", "pb"}[i%2], Status: "ok", Steps: steps}
+			row, err := runRow(r.ID, r)
+			if err == nil {
+				_, err = tx.Exec(`INSERT INTO runs`+runCols, row...)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		all, err := s.ListRuns("")
+		if err != nil || len(all) != maxAllRunsListed {
+			b.Fatalf("all runs: %d (%v)", len(all), err)
+		}
+		one, err := s.ListRuns("pa")
+		if err != nil || len(one) != maxRunsListed {
+			b.Fatalf("runs of pa: %d (%v)", len(one), err)
+		}
 	}
 }

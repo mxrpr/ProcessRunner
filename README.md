@@ -560,7 +560,7 @@ and the database holds only its SHA-256, so the URL can be shown only when it is
 | 404 | unknown token, deleted process, `webhookEnabled` not `true`, or the start is not a webhook start: the same answer for all |
 | 405 | any method but `POST` |
 | 413 | body over 1 MiB |
-| 429 | 4 webhook runs of this process are in progress (there is no queue: send it again later) |
+| 429 | 4 webhook runs of this process, or 32 timer and webhook runs of all processes, are in progress (there is no queue: send it again later, see [Webhooks](docs/configuration.md#webhooks)) |
 | 503 | the server is shutting down |
 
 With `webhookSecret` the request must carry `X-Hub-Signature-256: sha256=<hex>`, the HMAC-SHA256 of the raw body
@@ -599,9 +599,10 @@ Admins see deleted processes on the Processes page: `GET /api/processes/deleted`
 The global settings are a flat JSON object of setting name to value; a setting that is not set is missing.
 The names are those of the [process settings](#process-settings) without `timerEnabled`, `webhookEnabled` and
 `webhookSecret`, plus `serverLogLevel`
-(`debug`, `info` (default), `warn`, `error`) and `outboundAllow`: the host names, IP addresses and CIDR ranges
+(`debug`, `info` (default), `warn`, `error`), `outboundAllow`: the host names, IP addresses and CIDR ranges
 on internal networks that processes may connect to, separated by commas, spaces or line breaks, see
-[Outbound allow-list](docs/configuration.md#outbound-allow-list). Secrets are named, never stored here.
+[Outbound allow-list](docs/configuration.md#outbound-allow-list), and `runRetentionDays` (0 to 36500; unset or 0
+keeps runs forever), see [Retention](docs/configuration.md#retention). Secrets are named, never stored here.
 
 - `GET /api/settings` (editor): the settings; the editor shows them as the defaults of empty process settings.
 - `PUT /api/settings` (admin): replaces all of them with the body (a missing or empty setting is unset) and

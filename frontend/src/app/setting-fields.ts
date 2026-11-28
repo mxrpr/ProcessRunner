@@ -133,6 +133,17 @@ export const GLOBAL_SETTINGS: SettingSection[] = [
       },
     ],
   },
+  {
+    title: 'Retention',
+    fields: [
+      {
+        name: 'runRetentionDays',
+        label: 'Delete runs and process logs older than (days)',
+        number: true,
+        placeholder: 'empty: keep forever',
+      },
+    ],
+  },
 ];
 
 /**

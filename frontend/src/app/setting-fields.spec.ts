@@ -58,6 +58,8 @@ describe('setting sections', () => {
     expect(names(PROCESS_SETTINGS)).not.toContain('serverLogLevel');
     expect(names(GLOBAL_SETTINGS)).toContain('serverLogLevel');
     expect(names(GLOBAL_SETTINGS)).not.toContain('timerEnabled');
+    expect(names(GLOBAL_SETTINGS)).toContain('runRetentionDays');
+    expect(names(PROCESS_SETTINGS)).not.toContain('runRetentionDays');
   });
 });
 

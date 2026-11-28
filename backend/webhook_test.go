@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // hookXML is a webhook start with outputs outs -> body (one task with id t, or none) -> stop; settings are
@@ -537,6 +538,59 @@ func TestWebhookRunLimit(t *testing.T) {
 		if r.Status != "ok" {
 			t.Errorf("run %s: %s %s", r.ID, r.Status, r.Error)
 		}
+	}
+}
+
+// P-M4: maxBackgroundRuns caps the timer and webhook runs of all processes together: beyond it a webhook
+// gets 429 and a timer firing is skipped; once runs end, both start again.
+func TestBackgroundRunLimit(t *testing.T) {
+	old := maxBackgroundRuns
+	maxBackgroundRuns = 2
+	t.Cleanup(func() { maxBackgroundRuns = old })
+	logs := captureSystemLog(t)
+	e := newAPI(t)
+	root := e.login("root")
+	wait := script("t", `while [ ! -e &quot;$RUNNER_GO&quot; ]; do sleep 0.05; done`, "")
+	goFile := filepath.Join(t.TempDir(), "go")
+	var paths []string
+	for range 3 {
+		id := e.save(root, "", hookXML(wait, nil, hookOn))
+		if err := e.s.ReplaceData(id, map[string]string{"go": goFile}); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, e.newHook(root, id))
+	}
+	timed := e.save(root, "", timerXML("1m", true, beatTask))
+	if err := e.s.ReplaceData(timed, map[string]string{"beats": "0"}); err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range paths[:2] {
+		code, body := e.post(p, "")
+		expect(t, fmt.Sprint("process ", i+1), code, 202, body)
+	}
+	code, body := e.post(paths[2], "")
+	expect(t, "third process", code, 429, body)
+	if !strings.Contains(body, "too many timer and webhook runs are in progress") {
+		t.Errorf("429 body = %s", body)
+	}
+	t0 := time.Now()
+	e.sched.tick(context.Background(), t0)
+	e.sched.tick(context.Background(), t0.Add(time.Minute))
+	if !strings.Contains(logs.String(), `level=WARN msg="scheduled run skipped: too many timer and webhook runs are in progress" process=`+timed+` limit=2`) {
+		t.Errorf("log = %s", logs)
+	}
+	if err := os.WriteFile(goFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.sched.wg.Wait()
+	code, body = e.post(paths[2], "")
+	expect(t, "third process after the runs ended", code, 202, body)
+	e.sched.tick(context.Background(), t0.Add(2*time.Minute))
+	if runs := e.runsOf(timed); len(runs) != 1 || runs[0].Status != "ok" {
+		t.Errorf("timer runs = %+v, want 1 ok", runs)
+	}
+	if e.sched.bg != 0 {
+		t.Errorf("background runs counted after all ended: %d", e.sched.bg)
 	}
 }
 

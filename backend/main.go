@@ -369,10 +369,10 @@ func (h *api) listProcesses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type item struct {
-		ID      string      `json:"id"`
-		Name    string      `json:"name"`
-		LastRun *RunSummary `json:"lastRun"`
-		NextRun *time.Time  `json:"nextRun"` // the next scheduled run; null without an enabled timer
+		ID      string     `json:"id"`
+		Name    string     `json:"name"`
+		LastRun *LastRun   `json:"lastRun"`
+		NextRun *time.Time `json:"nextRun"` // the next scheduled run; null without an enabled timer
 	}
 	out := make([]item, len(list))
 	for i, p := range list {

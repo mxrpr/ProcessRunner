@@ -42,7 +42,7 @@ func (e *apiEnv) save(who, id, xml string) string {
 }
 
 // runsOf waits for the scheduled runs and returns the runs of process id, newest first.
-func (e *apiEnv) runsOf(id string) []*Run {
+func (e *apiEnv) runsOf(id string) []RunSummary {
 	e.t.Helper()
 	e.sched.wg.Wait()
 	runs, err := e.s.ListRuns(id)
@@ -126,7 +126,7 @@ func TestSchedulerSkipsWhileRunningAndStopsWithCtx(t *testing.T) {
 	runs := e.runsOf(id)
 	// The file never appears, so only the cancelled ctx (which kills the script) ends the run.
 	if len(runs) != 1 || runs[0].Status != "failed" || !strings.Contains(runs[0].Error, "signal: killed") {
-		t.Errorf("runs = %d, first %+v", len(runs), *runs[0])
+		t.Errorf("runs = %d, first %+v", len(runs), runs)
 	}
 }
 
