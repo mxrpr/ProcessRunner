@@ -206,6 +206,7 @@ func routes(s *Store, a *Auth, sched *scheduler, staticDir string) http.Handler 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/login", h.login)
 	mux.HandleFunc("POST /api/logout", h.logout)
+	mux.HandleFunc("GET /healthz", h.healthz) // no session: for Docker HEALTHCHECK and load balancers
 	// No session: the token is the credential. No method here, so another method gets 405, not the 404 below.
 	mux.HandleFunc(hookPath+"{token}", h.hook)
 	for _, rt := range apiRoutes(h) {
@@ -335,6 +336,20 @@ func (h *api) logout(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", HttpOnly: true, Secure: cookieSecure(),
 		SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// healthz answers 200 {"status":"ok"} when the database answers within 2 s, else 503. It tells nothing
+// else (no version, no error), as anyone can call it. Outside /api/, so the request log has it at debug only.
+// With the one connection, a long query also makes it wait: that is a server that cannot answer either.
+func (h *api) healthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := h.s.db.PingContext(ctx); err != nil {
+		slog.Warn("health check: database not reachable", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (h *api) me(w http.ResponseWriter, r *http.Request) {

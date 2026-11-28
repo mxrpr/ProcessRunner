@@ -186,7 +186,7 @@ func NewStore(dir string) (*Store, error) {
 	}
 	s := &Store{dir: dir, db: db}
 	// In this order: both imports store secrets, which needs the key, and the seed reads the imported settings.
-	for _, step := range []func() error{s.initSecrets, s.importJSON, s.importEnv, s.seedOutboundAllow} {
+	for _, step := range []func() error{s.initSecrets, s.importJSON, s.importEnv, s.seedOutboundAllow, s.failLeftoverRuns} {
 		if err := step(); err != nil {
 			db.Close()
 			return nil, err
@@ -228,20 +228,27 @@ func openDB(path string) (*sql.DB, error) {
 	// shortcut: reads wait for writes too (each is well under a millisecond here); add a read-only pool
 	// if a slow query ever holds up the runs.
 	db.SetMaxOpenConns(1)
-	if err := migrate(db); err != nil {
+	if err := migrate(db, path); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
 }
 
-func migrate(db *sql.DB) error {
+// migrate applies the pending schema steps to the database at path, after a copy of an existing one
+// (see backupBeforeMigrate).
+func migrate(db *sql.DB, path string) error {
 	var v int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		return err
 	}
 	if v > len(migrations) {
 		return fmt.Errorf("schema version %d is newer than this server knows (%d)", v, len(migrations))
+	}
+	if v > 0 && v < len(migrations) {
+		if err := backupBeforeMigrate(db, path, v); err != nil {
+			return err
+		}
 	}
 	for ; v < len(migrations); v++ {
 		err := inTx(db, func(tx *sql.Tx) error {
@@ -252,6 +259,31 @@ func migrate(db *sql.DB) error {
 			return fmt.Errorf("schema step %d: %w", v+1, err)
 		}
 	}
+	return nil
+}
+
+// backupBeforeMigrate writes a copy of the database at path, of schema version v, to path.pre-v<v> (mode
+// 0600), so that a rollback to the old server has a database it can open: the steps only go forward. An
+// existing copy is kept as it is: it is the one from before the first try of this upgrade.
+func backupBeforeMigrate(db *sql.DB, path string, v int) error {
+	dst := fmt.Sprintf("%s.pre-v%d", path, v)
+	// VACUUM INTO accepts an empty file, so it keeps this mode; O_EXCL tells whether a copy exists.
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		slog.Info("schema upgrade: keeping the existing copy of the database", "copy", dst)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("copy the database before the schema upgrade: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("copy the database before the schema upgrade: %w", err)
+	}
+	if _, err := db.Exec(`VACUUM INTO ?`, dst); err != nil {
+		os.Remove(dst) // best effort: a partial copy must not be kept as the one from before the upgrade
+		return fmt.Errorf("copy the database before the schema upgrade: %w", err)
+	}
+	slog.Info("schema upgrade: copied the database first", "copy", dst, "from", v, "to", len(migrations))
 	return nil
 }
 
@@ -636,6 +668,24 @@ func (s *Store) ListDeletedProcesses() ([]DeletedProcess, error) {
 	return list, rows.Err()
 }
 
+// serverStoppedMsg is the error of a run that was still running when the server stopped.
+const serverStoppedMsg = "the server stopped during the run"
+
+// failLeftoverRuns marks the runs that are stored as running as failed: no run is in progress before the
+// server starts, so these were cut off by a stop or a crash. They keep duration 0: when they ended is not
+// known. The subquery scans the runs_summary index (it holds status), not the run JSON: once per start.
+func (s *Store) failLeftoverRuns() error {
+	res, err := s.db.Exec(`UPDATE runs SET status = 'failed', run = json_set(run, '$.status', 'failed', '$.error', ?)
+		WHERE id IN (SELECT id FROM runs WHERE status = 'running')`, serverStoppedMsg)
+	if err != nil {
+		return fmt.Errorf("mark the runs cut off by the last stop as failed: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n > 0 {
+		slog.Warn("runs cut off by the last stop marked as failed", "runs", n)
+	}
+	return nil
+}
+
 // NewRunID sorts by time when compared as strings (fixed 19-digit nanoseconds until 2286).
 func NewRunID() string {
 	return fmt.Sprintf("%d-%s", time.Now().UnixNano(), randHex(4))
@@ -745,7 +795,8 @@ func (s *Store) LastRuns() (map[string]*RunSummary, error) {
 	return last, rows.Err()
 }
 
-// RunStats counts all runs, and those started at or after since with their failures and average duration.
+// RunStats counts all finished runs, and those started at or after since with their failures and average
+// duration. Runs still running are left out: Active counts them, and their duration is not known yet.
 // "Started" is the time in the run id (see NewRunID; the JSON import kept the ids, which had the same
 // format), so the count reads the primary key range of since, not every run; started_at does not sort.
 // The id is taken a few microseconds before Run.StartedAt is set, which only matters right at since.
@@ -755,8 +806,9 @@ func (s *Store) LastRuns() (map[string]*RunSummary, error) {
 func (s *Store) RunStats(since time.Time) (runStats, error) {
 	var rs runStats
 	var ms int64
-	err := s.db.QueryRow(`SELECT (SELECT count(*) FROM runs), count(*), coalesce(sum(status = 'failed'), 0),
-		coalesce(sum(duration_ms), 0) FROM runs WHERE id >= ?`, strconv.FormatInt(since.UnixNano(), 10)).
+	err := s.db.QueryRow(`SELECT (SELECT count(*) FROM runs WHERE status != 'running'), count(*),
+		coalesce(sum(status = 'failed'), 0), coalesce(sum(duration_ms), 0) FROM runs
+		WHERE id >= ? AND status != 'running'`, strconv.FormatInt(since.UnixNano(), 10)).
 		Scan(&rs.Total, &rs.Today, &rs.FailedToday, &ms)
 	if err != nil {
 		return runStats{}, err

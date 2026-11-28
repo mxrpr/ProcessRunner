@@ -29,7 +29,7 @@ type Step struct {
 type Run struct {
 	ID        string    `json:"id"`
 	ProcessID string    `json:"processId"`
-	Status    string    `json:"status"` // ok | failed
+	Status    string    `json:"status"` // running (stored at the start, see executeStart) | ok | failed
 	Error     string    `json:"error"`
 	StartedAt time.Time `json:"startedAt"`
 	StartedBy string    `json:"startedBy"`
@@ -121,7 +121,8 @@ type runner struct {
 // (canRun); without it run_bash_ps steps fail and the run does not enter a called process that reaches one,
 // which costs a non-admin run one read of each process below the callee per call step. A called process
 // keeps the admin right only if adminAt says that the user who last saved it is an admin now. The run is
-// listed in s.active while it executes. Start and finish go to the system log and to the process log.
+// listed in s.active while it executes, and stored with status running from its start. Start and finish
+// go to the system log and to the process log.
 func execute(ctx context.Context, s *Store, g *Graph, p Process, startedBy string, admin bool, adminAt func(user, at string) bool) *Run {
 	return executeStart(ctx, s, g, p, NewRunID(), startedBy, admin, adminAt, nil)
 }
@@ -130,10 +131,16 @@ func execute(ctx context.Context, s *Store, g *Graph, p Process, startedBy strin
 // webhook start (nil for any other run): its mapped outputs are written like those of any step.
 func executeStart(ctx context.Context, s *Store, g *Graph, p Process, id, startedBy string, admin bool,
 	adminAt func(user, at string) bool, start map[string]string) *Run {
-	run := &Run{ID: id, ProcessID: p.ID, Status: "ok", StartedAt: time.Now().UTC(), StartedBy: startedBy,
+	run := &Run{ID: id, ProcessID: p.ID, Status: "running", StartedAt: time.Now().UTC(), StartedBy: startedBy,
 		Version: p.CurrentVersion, Steps: []Step{}}
 	s.active.add(ActiveRun{ID: run.ID, ProcessID: p.ID, ProcessName: p.Name, StartedBy: startedBy, StartedAt: run.StartedAt})
 	defer s.active.remove(run.ID)
+	// Stored now, so a restart does not lose the run (NewStore marks a leftover one failed); the caller's
+	// SaveRun of the result replaces the row. A failed insert does not stop the run: only its row is late.
+	if err := s.SaveRun(run); err != nil {
+		slog.Error("save started run", "run", run.ID, "process", p.ID, "err", err)
+	}
+	run.Status = "ok"
 	r := &runner{ctx: withOutbound(ctx, s), s: s, run: run, pid: p.ID, data: map[string]map[string]string{}, admin: admin, adminAt: adminAt, start: start}
 	ps, err := r.settings(g)
 	r.log = processLogger(s, p.ID, run.ID, ps) // without settings (err): the default log, and the run fails

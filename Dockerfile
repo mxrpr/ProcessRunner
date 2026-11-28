@@ -27,4 +27,7 @@ ENV ADDR=0.0.0.0:8080 DATA_DIR=/data STATIC_DIR=/app/static
 USER runner
 VOLUME /data
 EXPOSE 8080
+# busybox wget of the base image; port 8080 of ADDR (change both together).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 ENTRYPOINT ["/app/process-runner"]

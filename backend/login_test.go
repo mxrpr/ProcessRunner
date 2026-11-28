@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -184,5 +186,58 @@ func TestExposed(t *testing.T) {
 		if got := exposed(addr); got != want {
 			t.Errorf("exposed(%q) = %v, want %v", addr, got, want)
 		}
+	}
+}
+
+// O-M3, S-L4: the first admin password is in a file only its owner can read, not in the log, and the file
+// goes once that admin's password is changed; another user's new password keeps it.
+func TestInitialAdminPasswordFile(t *testing.T) {
+	e := newAPI(t)
+	path := filepath.Join(e.s.dir, initialAdminFile)
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("password file: %v (%v), want mode 0600", info, err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := strings.TrimSuffix(string(b), "\n")
+	code, body := e.do("", "POST", "/api/login", `{"username":"admin","password":"`+pw+`"}`)
+	expect(t, "login with the file's password", code, 200, body)
+
+	root := e.login("root")
+	code, body = e.do(root, "PUT", "/api/users/ed", `{"password":"another-password"}`)
+	expect(t, "new password of ed", code, 204, body)
+	code, body = e.do(root, "PUT", "/api/users/admin", `{"role":"admin"}`)
+	expect(t, "role of admin", code, 204, body)
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("file after other changes: %v, want it kept", err)
+	}
+	code, body = e.do(root, "PUT", "/api/users/admin", `{"password":"a-new-password"}`)
+	expect(t, "new password of admin", code, 204, body)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("file after the admin's new password: %v, want it deleted", err)
+	}
+}
+
+// A file left from an earlier database is replaced by the password of the new admin.
+func TestInitialAdminPasswordReplacesOldFile(t *testing.T) {
+	s := newStore(t, nil)
+	path := filepath.Join(s.dir, initialAdminFile)
+	if err := os.WriteFile(path, []byte("old-password\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewAuth(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	info, serr := os.Stat(path)
+	if err != nil || serr != nil || info.Mode().Perm() != 0o600 || string(b) == "old-password\n" {
+		t.Fatalf("file = %q, %v (%v, %v)", b, info, err, serr)
+	}
+	if _, _, ok := a.Login("admin", strings.TrimSuffix(string(b), "\n")); !ok {
+		t.Error("the password in the file does not log in")
 	}
 }

@@ -214,7 +214,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
           </tr>
         </thead>
         <tbody>
-          @for (r of recent(); track r.id) {
+          @for (r of finished(); track r.id) {
             <tr>
               <td>
                 <a class="badge" [class]="'badge-' + r.status" [routerLink]="['/runs', r.id]">{{
@@ -258,6 +258,8 @@ export class Dashboard {
   /** Clock for relative times and elapsed time; set on every refresh. */
   now = signal(Date.now());
   names = computed(() => new Map(this.processes().map((p) => [p.id, p.name])));
+  /** Running runs are listed under Running processes, so Recent runs leaves them out. */
+  finished = computed(() => this.recent().filter((r) => r.status !== 'running'));
 
   protected bytes = formatBytes;
   protected duration = formatDuration;

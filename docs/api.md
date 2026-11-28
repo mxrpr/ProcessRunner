@@ -18,7 +18,7 @@ roles and the login in [Security model](configuration.md#security-model) and
 - Bodies are JSON and at most 4 MiB (`maxBody`); a larger one gets 413. A webhook body is at most 1 MiB.
 - A request with a body must send `Content-Type: application/json` (parameters such as `; charset=utf-8` are
   fine), else 415. This holds for every route except the webhook URL, which takes any body.
-- Except for the login and the webhook URL, a request needs the session cookie, see [Examples](#examples). Without a
+- Except for the login, the webhook URL and `GET /healthz`, a request needs the session cookie, see [Examples](#examples). Without a
   valid one the answer is 401, and with a role below the one in the table 403.
 - A `POST`, `PUT` or `DELETE` that a browser sends from another origin (another port or host counts) gets 403
   `cross-origin request refused`. A request without an `Origin` header, as curl sends it, is not affected. The
@@ -60,6 +60,7 @@ Roles: `viewer` < `editor` < `admin`; a route needs at least the role shown. "an
 |---|---|---|---|
 | `POST /api/login` | any | `{username, password}` | 200 `{username, role}` and the `session` cookie; 401 for a wrong login, 429 after too many, see [Authentication and sessions](configuration.md#authentication-and-sessions) |
 | `POST /api/logout` | any | none | 204, the cookie is cleared |
+| `GET /healthz` | any | none | 200 `{"status":"ok"}` when the database answers within 2 s, else 503 `{"status":"unavailable"}`; nothing else (no version). Outside `/api/`, logged at debug only |
 | `POST /api/hooks/{token}` | any | any, up to 1 MiB; header `X-Hub-Signature-256` when the process has a signature secret | 202 `{runId}`, the run goes on in the background |
 | `GET /api/me` | viewer | none | 200 `{username, role}` |
 | `GET /api/processes` | viewer | none | 200 `[{id, name, lastRun: {id, status, startedAt} or null, nextRun}]`, by name |
@@ -83,7 +84,7 @@ Roles: `viewer` < `editor` < `admin`; a route needs at least the role shown. "an
 | `GET /api/stats` | viewer | none | 200 host, server and run figures, see [Dashboard API](../README.md#dashboard-api) |
 | `GET /api/users` | admin | none | 200 `[{username, role}]` |
 | `POST /api/users` | admin | `{username, password, role}` | 201 `{username, role}` |
-| `PUT /api/users/{name}` | admin | `{role?, password?}`, at least one | 204; the user is logged out everywhere |
+| `PUT /api/users/{name}` | admin | `{role?, password?}`, at least one | 204; the user is logged out everywhere. A new password of `admin` deletes `DATA_DIR/initial-admin-password` |
 | `DELETE /api/users/{name}` | admin | none | 204; the user is logged out everywhere |
 | `GET /api/secrets` | editor | none | 200 `[{name, host}]`, never values |
 | `PUT /api/secrets/{name}` | admin | `{value, host}` | 200 `{name, host}` |
@@ -110,8 +111,8 @@ Notes:
 |---|---|
 | `id` | run id, such as `1767000000000000000-1a2b3c4d` (start time in nanoseconds, then random hex) |
 | `processId` | the process that ran |
-| `status` | `ok` or `failed` |
-| `error` | the error that stopped the run, `""` when `ok` |
+| `status` | `running` (stored at the start; `steps` is still `[]`), `ok` or `failed` |
+| `error` | the error that stopped the run, `""` when `ok` or `running`; `the server stopped during the run` for a run cut off by a server stop (marked at the next start) |
 | `startedAt` | start time, RFC 3339 |
 | `startedBy` | the user name, `scheduler:<user>` for a timer run, `webhook:<user>` for a webhook run |
 | `version` | the process version that ran; missing on runs from before versions existed |

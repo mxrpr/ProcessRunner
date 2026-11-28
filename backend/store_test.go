@@ -419,6 +419,7 @@ func TestRunStats(t *testing.T) {
 		{midnight.UnixNano() - 1, 9999, "p1", "failed"}, // yesterday
 		{midnight.UnixNano(), 100, "p1", "ok"},
 		{midnight.Add(time.Hour).UnixNano(), 201, "p2", "failed"},
+		{midnight.Add(2 * time.Hour).UnixNano(), 5000, "p2", "running"}, // not finished: not counted
 	} {
 		run := &Run{ID: fmt.Sprintf("%d-a", r.ns), ProcessID: r.process, Status: r.status,
 			Steps: []Step{{NodeID: "x", DurationMs: r.ms}}}
@@ -478,5 +479,112 @@ func BenchmarkStatsAndProcessList(b *testing.B) {
 		if last, err := s.LastRuns(); err != nil || len(last) != len(ids) {
 			b.Fatalf("last runs: %d (%v)", len(last), err)
 		}
+	}
+}
+
+// A-M1: a run stored as running when the server starts was cut off by the last stop and is marked failed;
+// finished runs stay as they are.
+func TestNewStoreFailsLeftoverRuns(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []*Run{
+		{ID: "1-a", ProcessID: "p1", Status: "running", StartedBy: "ann"},
+		{ID: "2-b", ProcessID: "p2", Status: "running", StartedBy: "bob"},
+		{ID: "3-c", ProcessID: "p1", Status: "ok", Steps: []Step{{NodeID: "start", DurationMs: 4}}},
+		{ID: "4-d", ProcessID: "p2", Status: "failed", Error: "boom"},
+	} {
+		if err := s.SaveRun(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s, err = NewStore(dir); err != nil { // the restart
+		t.Fatal(err)
+	}
+	for id, want := range map[string][3]string{
+		"1-a": {"failed", "the server stopped during the run", "ann"},
+		"2-b": {"failed", "the server stopped during the run", "bob"},
+		"3-c": {"ok", "", ""},
+		"4-d": {"failed", "boom", ""},
+	} {
+		r, err := s.GetRun(id)
+		if err != nil || r.Status != want[0] || r.Error != want[1] || r.StartedBy != want[2] {
+			t.Errorf("run %s = %+v (%v), want status %q error %q", id, r, err, want[0], want[1])
+		}
+	}
+	var running int
+	if err := s.db.QueryRow(`SELECT count(*) FROM runs WHERE status = 'running'`).Scan(&running); err != nil || running != 0 {
+		t.Errorf("running rows = %d (%v), want 0", running, err)
+	}
+}
+
+// O-M5: an upgrade of an existing database first copies it to runner.db.pre-v<old version>.
+func TestMigrateCopiesTheOldDatabase(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "runner.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(strings.Join(migrations[:3], ";") + `; PRAGMA user_version = 3;
+		INSERT INTO processes(id, name, xml, saved_by, current_version) VALUES('aa', 'A', '<a/>', 'ann', 1);`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if _, err := NewStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path + ".pre-v3")
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("copy: %v (%v), want mode 0600", info, err)
+	}
+	cp, err := sql.Open("sqlite", path+".pre-v3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cp.Close()
+	var v int
+	var name string
+	if err := cp.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 3 {
+		t.Errorf("copy user_version = %d (%v), want 3", v, err)
+	}
+	if err := cp.QueryRow(`SELECT name FROM processes WHERE id = 'aa'`).Scan(&name); err != nil || name != "A" {
+		t.Errorf("copy process = %q (%v)", name, err)
+	}
+	// Up to date: no copy of the current version.
+	if _, err := NewStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(fmt.Sprintf("%s.pre-v%d", path, len(migrations))); !os.IsNotExist(err) {
+		t.Errorf("copy of an up-to-date database: %v", err)
+	}
+}
+
+// O-M5: a copy left by an earlier try of the upgrade is kept: it is the one from before that try.
+func TestMigrateKeepsAnExistingCopy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "runner.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(strings.Join(migrations[:4], ";") + `; PRAGMA user_version = 4;`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := os.WriteFile(path+".pre-v4", []byte("earlier copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(new(int)); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path + ".pre-v4"); err != nil || string(b) != "earlier copy" {
+		t.Errorf("copy = %q (%v), want it kept", b, err)
 	}
 }

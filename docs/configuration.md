@@ -50,6 +50,9 @@ reverse proxy (nginx, Caddy, Traefik) in front of it when it is reachable from o
 `COOKIE_SECURE` is not `true`, the start logs one warning that says so. `./start.sh` and Docker listen on
 `0.0.0.0:8080`, so they show it until `COOKIE_SECURE=true` is set (or `ADDR=127.0.0.1:8080`).
 
+**Health check:** `GET /healthz` (no login) answers 200 `{"status":"ok"}` when the database answers, else 503.
+The Docker image checks it every 30 s (`HEALTHCHECK`); a load balancer or monitor can use it too.
+
 The API also refuses cross-origin and non-JSON requests, and a reverse proxy must pass `Host` on unchanged, see
 [Authentication and sessions](#authentication-and-sessions). The routes are in the [API reference](api.md).
 
@@ -61,6 +64,12 @@ The API also refuses cross-origin and non-JSON requests, and a reverse proxy mus
 - `DATA_DIR/secret.key` (mode 0600) is the key of the secret values, unless `SECRET_KEY` is set, see
   [Secrets](#secrets).
 - `DATA_DIR/logs/` holds the process logs as plain files, see [Logging](#logging).
+- `DATA_DIR/initial-admin-password` (mode 0600) holds the password of the first admin until it is changed, see
+  [Authentication and sessions](#authentication-and-sessions).
+- `DATA_DIR/runner.db.pre-v<N>` (mode 0600) is a copy of the database as it was at schema version N, written
+  before a newer server changes the schema. It is what a rollback to the older server needs, see
+  [CHANGELOG.md](../CHANGELOG.md#upgrade-and-rollback). An existing copy is kept; delete it once the new version
+  works. It holds the secret values (encrypted, as `runner.db`) and the runs of that time.
 - **Backup:** `scripts/backup.sh <backup dir> [days to keep]` copies `runner.db` while the server runs
   (SQLite online backup, so the copy is consistent), checks the copy with `PRAGMA integrity_check`, packs
   `logs/`, and deletes backups older than 14 days (or the given number). It needs `python3` and reads
@@ -115,11 +124,11 @@ The API also refuses cross-origin and non-JSON requests, and a reverse proxy mus
     down; it does not replace long passwords.
   - The server checks only a few passwords at the same time (half the CPUs), so a flood of logins cannot use
     all of them.
-- **First admin:** when there are no users, the first start creates `admin` with a random password and prints
-  `Created user "admin" with password ... (shown only once)` to stdout. With `./start.sh` that goes to
-  `backend/data/server.log`, and `start.sh` shows the line when its start created it; in Docker use
-  `docker logs <container> 2>&1 | grep 'Created user'`. Log in, then add your own users on the Users page. The
-  password cannot be shown again: change it with the Users page.
+- **First admin:** when there are no users, the first start creates `admin` with a random password and writes
+  it to `DATA_DIR/initial-admin-password` (mode 0600, readable only by the server's user). The server log has only
+  the file name. `./start.sh` shows the password when its start created the file; in Docker use
+  `docker exec <container> cat /data/initial-admin-password`. Log in, change the password of `admin` on the Users
+  page (`PUT /api/users/admin`): that deletes the file. Then add your own users there.
 - **Last admin:** the last admin cannot be deleted or given another role (409). You cannot delete your own account.
 - **Cross-origin requests:** a `POST`, `PUT` or `DELETE` that a browser sends from another origin gets 403, as
   `SameSite=Strict` still sends the cookie from another port or a sibling subdomain. The server reads
@@ -499,7 +508,9 @@ the last value written per key.
 ## Logging
 
 - **Server log:** **Settings → Server log → Level** (`info` by default); a change applies at once. With
-  `./start.sh` it goes to `backend/data/server.log`; in Docker, see `docker logs`.
+  `./start.sh` it goes to `backend/data/server.log`, mode 0600; when it is over 10 MB at a start, `start.sh` moves it
+  to `server.log.1` (and `.1` to `.2`, `.2` to `.3`; the oldest is dropped). In Docker, see `docker logs`, and cap it
+  with `--log-opt max-size=10m --log-opt max-file=3`.
 - **Process log:** **Process log** on the **Settings** page (for all processes) and in the **Process settings**
   (for one) has **Write the process log** (`true` by default) and **Level** (`info` by default; `debug` adds
   every step's inputs and outputs). View it in the editor's **Log** tab. The files are

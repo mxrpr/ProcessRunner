@@ -5,8 +5,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"sync"
@@ -131,7 +134,12 @@ func clientKey(remoteAddr string) string {
 // dummyHash makes a login for an unknown user cost as much as a wrong password (no user enumeration by timing).
 var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("dummy password"), bcrypt.DefaultCost)
 
-// NewAuth loads users; with none, it creates "admin" and prints its random password once.
+// initialAdminFile (in DATA_DIR) holds the random password of the first admin until it is changed. Not the
+// server log: that is kept, copied and shown to more people than this file (mode 0600).
+const initialAdminFile = "initial-admin-password"
+
+// NewAuth loads users; with none, it creates "admin" with a random password and writes that to
+// initialAdminFile.
 func NewAuth(s *Store) (*Auth, error) {
 	list, err := s.LoadUsers()
 	if err != nil {
@@ -143,13 +151,48 @@ func NewAuth(s *Store) (*Auth, error) {
 		a.users[u.Username] = u
 	}
 	if len(a.users) == 0 {
-		pw := rand.Text()
-		if err := a.AddUser("admin", pw, "admin"); err != nil {
+		if err := a.addFirstAdmin(); err != nil {
 			return nil, err
 		}
-		fmt.Printf("Created user \"admin\" with password %s (shown only once)\n", pw)
 	}
 	return a, nil
+}
+
+// addFirstAdmin creates "admin" with a random password, written to initialAdminFile first, so the password
+// is never lost: a file left from an earlier database (its admin is gone) is replaced.
+func (a *Auth) addFirstAdmin() error {
+	path := filepath.Join(a.store.dir, initialAdminFile)
+	pw := rand.Text()
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove the old %s: %w", initialAdminFile, err)
+	}
+	// O_EXCL: never write the password through a file or link that is already there.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("write %s: %w", initialAdminFile, err)
+	}
+	_, err = f.WriteString(pw + "\n")
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = a.AddUser("admin", pw, "admin")
+	}
+	if err != nil {
+		os.Remove(path) // best effort: the password of an account that was not created is no use
+		return fmt.Errorf("create the first admin: %w", err)
+	}
+	slog.Info(`created user "admin"; its password is in the file`, "file", path)
+	return nil
+}
+
+// dropInitialPassword deletes initialAdminFile once the first admin's password has been changed: from then
+// on it holds a password that no longer works.
+func (a *Auth) dropInitialPassword() {
+	path := filepath.Join(a.store.dir, initialAdminFile)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("could not delete the file of the first admin password", "file", path, "err", err)
+	}
 }
 
 func (a *Auth) saveLocked() error {
@@ -226,7 +269,8 @@ func (a *Auth) DeleteUser(name string) error {
 
 // UpdateUser sets the role and the password of user name ("" keeps the old one) and ends that user's
 // sessions. It expects input already validated by the API layer, and refuses to take the admin role from
-// the last admin (errLastAdmin). The account keeps its creation time: it is still the same user.
+// the last admin (errLastAdmin). The account keeps its creation time: it is still the same user. A new
+// password of "admin" deletes initialAdminFile.
 func (a *Auth) UpdateUser(name, role, password string) error {
 	var hash []byte
 	if password != "" {
@@ -257,6 +301,9 @@ func (a *Auth) UpdateUser(name, role, password string) error {
 		return err
 	}
 	a.dropSessionsLocked(name)
+	if hash != nil && name == "admin" {
+		a.dropInitialPassword()
+	}
 	return nil
 }
 

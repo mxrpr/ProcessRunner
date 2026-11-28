@@ -49,7 +49,8 @@ export interface Step {
   error: string;
   durationMs: number;
 }
-export type RunStatus = 'ok' | 'failed';
+/** running: stored at the start; a run cut off by a server stop becomes failed at the next start. */
+export type RunStatus = 'running' | 'ok' | 'failed';
 export interface Run {
   id: string;
   processId: string;

@@ -135,6 +135,34 @@ describe('Dashboard', () => {
     }
   });
 
+  it('lists a running run under Running processes only, not again under Recent runs', () => {
+    const fixture = TestBed.createComponent(Dashboard);
+    vi.advanceTimersByTime(0);
+    http.expectOne('/api/stats').flush(STATS);
+    http.expectOne('/api/runs/active').flush([
+      {
+        id: 'r3',
+        processId: 'p1',
+        processName: 'Invoices',
+        startedBy: 'carol',
+        startedAt: '2026-01-01T00:00:00Z',
+        currentNodeId: 'n1',
+        currentNodeName: 'Fetch',
+        stepCount: 1,
+      },
+    ]);
+    http.expectOne('/api/processes').flush(PROCESSES);
+    http
+      .expectOne('/api/runs')
+      .flush([{ ...RUNS[0], id: 'r3', status: 'running', startedBy: 'carol' }, ...RUNS]);
+    fixture.detectChanges();
+    const text = fixture.nativeElement.textContent;
+    expect(text).toContain('Fetch');
+    expect(text.split('carol').length - 1).toBe(1);
+    expect(text).toContain('alice');
+    expect(text).toContain('bob');
+  });
+
   it('shows the error when a run is refused', () => {
     const fixture = TestBed.createComponent(Dashboard);
     vi.advanceTimersByTime(0);

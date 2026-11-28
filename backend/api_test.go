@@ -485,6 +485,10 @@ func TestAPIActiveRuns(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
+	// A-M1: while it runs, the run is stored as running, and only finished runs count in the stats.
+	if len(active) == 1 {
+		checkStoredWhileRunning(t, e, vi, p.ID, active[0].ID)
+	}
 	if err := os.WriteFile(goFile, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -492,6 +496,11 @@ func TestAPIActiveRuns(t *testing.T) {
 	json.Unmarshal([]byte(<-done), &run)
 	if len(active) != 1 {
 		t.Fatalf("active = %+v", active)
+	}
+	code, body = e.do(vi, "GET", "/api/runs/"+run.ID, "")
+	var stored Run
+	if err := json.Unmarshal([]byte(body), &stored); err != nil || code != 200 || stored.Status != "ok" || len(stored.Steps) != 3 {
+		t.Errorf("stored run after the end: %d %s", code, body)
 	}
 	a := active[0]
 	if a.ID != run.ID || a.ProcessID != p.ID || a.ProcessName != "waiter" || a.StartedBy != "root" ||
@@ -501,6 +510,46 @@ func TestAPIActiveRuns(t *testing.T) {
 	code, body = e.do(vi, "GET", "/api/runs/active", "")
 	if code != 200 || body != "[]\n" {
 		t.Errorf("after the run: %d %s", code, body)
+	}
+}
+
+// checkStoredWhileRunning checks that run id of process pid, in progress, is stored with status running and
+// shown as such by the run, run list and process list endpoints, and is left out of the stats.
+func checkStoredWhileRunning(t *testing.T, e *apiEnv, cookie, pid, id string) {
+	t.Helper()
+	code, body := e.do(cookie, "GET", "/api/runs/"+id, "")
+	var r Run
+	if err := json.Unmarshal([]byte(body), &r); err != nil || code != 200 || r.Status != "running" || r.ProcessID != pid {
+		t.Errorf("run while running: %d %s", code, body)
+	}
+	var list []Run
+	_, body = e.do(cookie, "GET", "/api/runs?process="+pid, "")
+	if err := json.Unmarshal([]byte(body), &list); err != nil || len(list) != 1 || list[0].Status != "running" {
+		t.Errorf("runs while running: %s", body)
+	}
+	var procs []struct{ LastRun RunSummary }
+	_, body = e.do(cookie, "GET", "/api/processes", "")
+	if err := json.Unmarshal([]byte(body), &procs); err != nil || len(procs) != 1 || procs[0].LastRun.Status != "running" {
+		t.Errorf("process list while running: %s", body)
+	}
+	var stats struct{ Runs runStats }
+	_, body = e.do(cookie, "GET", "/api/stats", "")
+	if err := json.Unmarshal([]byte(body), &stats); err != nil || stats.Runs != (runStats{Active: 1}) {
+		t.Errorf("stats while running: %s", body)
+	}
+}
+
+// O-M2: the health check needs no session and tells only ok or not.
+func TestHealthz(t *testing.T) {
+	e := newAPI(t)
+	code, body := e.do("", "GET", "/healthz", "")
+	if code != 200 || body != "{\"status\":\"ok\"}\n" {
+		t.Errorf("healthz: %d %s", code, body)
+	}
+	e.s.db.Close()
+	code, body = e.do("", "GET", "/healthz", "")
+	if code != 503 || body != "{\"status\":\"unavailable\"}\n" {
+		t.Errorf("healthz without the database: %d %s", code, body)
 	}
 }
 

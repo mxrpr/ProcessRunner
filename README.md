@@ -81,17 +81,23 @@ Go 1.27 or newer (an older Go 1.21+ downloads the 1.27.4 toolchain that `backend
 git clone https://github.com/mxrpr/ProcessRunner.git
 cd ProcessRunner
 (cd frontend && npm ci)      # once, and after package.json changes
-./start.sh                   # builds the UI (if not built) and the server, starts it in the background
+./start.sh                   # builds the UI (when missing or older than its sources) and the server, starts it in the background
 ```
 
 `./start.sh` listens on `0.0.0.0:8080`, which is reachable from your network over plain HTTP: the server log warns about it
 at each start. Put a TLS proxy in front and set `COOKIE_SECURE=true`, or use `ADDR=127.0.0.1:8080 ./start.sh` for this machine
-only (see [Server](docs/configuration.md#server)). It writes the log to `backend/data/server.log` and the PID to `backend/data/server.pid`. `./stop.sh` stops the server.
-After changing frontend code, run `(cd frontend && npx ng build)` or delete `frontend/dist`, then restart.
+only (see [Server](docs/configuration.md#server)). It writes the log to `backend/data/server.log` (mode 0600; over 10 MB it
+is moved to `server.log.1` at the next start, keeping `.1` to `.3`) and the PID to `backend/data/server.pid`. `./stop.sh` stops the server.
+`./start.sh` rebuilds the UI when a file in `frontend/src`, `frontend/angular.json` or `frontend/package-lock.json` is
+newer than the built one, so a restart after a `git pull` or a frontend change serves the new UI.
 
-**First login:** on the first start the server creates the user `admin` with a random password. The password is printed
-once: `./start.sh` shows it, and it is also in `backend/data/server.log`. Log in at `http://<host>:8080`, then create
-your own users on the Users page.
+**First login:** on the first start the server creates the user `admin` with a random password and writes it to
+`backend/data/initial-admin-password` (mode 0600; the server log has only the file name). `./start.sh` shows it once.
+Log in at `http://<host>:8080`, change the password of `admin` on the Users page (that deletes the file), then create
+your own users there.
+
+**Upgrading:** read [CHANGELOG.md](CHANGELOG.md) first: it lists what changed, the steps after an upgrade, and how to
+roll back. Before it changes the schema, the server copies the database to `runner.db.pre-v<old version>`.
 
 **Upgrading from a version that stored JSON files:** stop the server and back up `backend/data` first
 (`./stop.sh && cp -r backend/data backend/data.bak`), then start it with `./start.sh`. The first start imports everything into
@@ -134,8 +140,9 @@ The server runs as an unprivileged user and keeps all its data in the volume `/d
 git clone https://github.com/mxrpr/ProcessRunner.git
 cd ProcessRunner
 docker build -t process-runner .
-docker run -d --name process-runner -p 8080:8080 -v process-runner-data:/data process-runner
-docker logs process-runner 2>&1 | grep 'Created user'     # the first admin password
+docker run -d --name process-runner -p 8080:8080 -v process-runner-data:/data \
+  --log-opt max-size=10m --log-opt max-file=3 process-runner
+docker exec process-runner cat /data/initial-admin-password   # the first admin password
 ```
 
 Then open `http://<host>:8080`. The mail server, the AI provider and the log levels are set on the **Settings**
@@ -152,6 +159,9 @@ Things to know when running in Docker:
 - **Local AI:** to reach a model running on the host, such as Ollama, use
   `--add-host=host.docker.internal:host-gateway` and the base URL `http://host.docker.internal:11434/v1`.
 - **Dashboard stats:** memory and load show the host's values; the disk is the `/data` volume.
+- **Health:** the image has a `HEALTHCHECK` on `GET /healthz` (port 8080; change it too if you change `ADDR`), so
+  `docker ps` shows `healthy` or `unhealthy`.
+- **Logs:** the server logs to stdout; without `--log-opt max-size` the default `json-file` driver keeps all of it.
 
 ## How to configure
 
@@ -513,6 +523,10 @@ All `GET`, for any logged-in user:
   100 runs of one process.
 - `/api/runs/active`: runs in progress, oldest first:
   `[{id, processId, processName, startedBy, startedAt, currentNodeId, currentNodeName, stepCount}]`.
+  A run is also stored from its start with status `running` (in `/api/runs`, `/api/runs/{id}` and as `lastRun`),
+  and replaced by its result when it ends; the dashboard lists it under *Running processes* only. A run that was
+  still running when the server stopped is marked `failed` with the error `the server stopped during the run` at
+  the next start.
   Runs execute inside the `POST /api/processes/{id}/run` request; the run record has `startedBy` (username, or
   `scheduler:<username>` for a scheduled run and `webhook:<username>` for a webhook run, which run in the
   background) and `version`, the process version that ran (missing on runs from before versions existed).
@@ -523,6 +537,7 @@ All `GET`, for any logged-in user:
   Host values come from `/proc` (Linux; a value that cannot be read is 0) and the disk of `DATA_DIR`;
   CPU is sampled every 5 s (0 until the second sample). "Today" starts at local midnight. A run's duration is
   the sum of its top-level steps; "today" counts the runs whose id (start time in nanoseconds) is after midnight.
+  `total`, `today`, `failedToday` and `avgDurationMsToday` count finished runs only; `active` counts the running ones.
 
 ### Webhook API
 
@@ -533,8 +548,8 @@ and the database holds only its SHA-256, so the URL can be shown only when it is
   URL, or replaces it (the old one stops working at once), and returns `{path: "/api/hooks/<token>"}`, once.
 - `DELETE /api/processes/{id}/webhook` (editor): removes it; 404 when there is none.
 - `POST /api/hooks/<token>` (no login; the body is free, at most 1 MiB): starts a run in the background and
-  answers `202 {runId}` at once. The run is in `/api/runs/active` while it runs and in `/api/runs/{runId}` once
-  it has finished. The request's values are the outputs of the webhook start, written to the data as the first
+  answers `202 {runId}` at once. The run is in `/api/runs/active` while it runs, and in `/api/runs/{runId}` with
+  status `running` from its start (a moment after the 202) and with its result once it has finished. The request's values are the outputs of the webhook start, written to the data as the first
   step of the run.
 
 | Status | When |
