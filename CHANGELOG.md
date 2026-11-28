@@ -73,6 +73,12 @@ Schema steps (`PRAGMA user_version`) in this release:
 | 4 | table `webhooks` (the SHA-256 of each webhook token) |
 | 5 | column `users.created_at` (old accounts get `''` and count as older than everything saved under their name) |
 
+### Documentation
+
+- [Running in production](docs/configuration.md#running-in-production) (nginx, Caddy, Docker, systemd, health check,
+  [growth of the data](docs/configuration.md#growth)), [docs/development.md](docs/development.md), and recipes for start
+  events and the outbound filter in [adding elements](docs/adding-elements.md).
+
 ### Upgrade
 
 1. Back up: `scripts/backup.sh <backup dir>` (or stop the server and copy `DATA_DIR`), and keep `secret.key`

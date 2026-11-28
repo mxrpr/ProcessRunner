@@ -9,6 +9,7 @@ Draw a process in the browser with BPMN shapes, and the server runs it step by s
   webhooks, logging
 - [Examples](#examples)
 - [How to add new elements to the UI](#how-to-add-new-elements-to-the-ui)
+- [Development](docs/development.md): one test, fuzzing, frontend tests, seeding, a scratch data directory
 - [Reference](#reference)
 
 ## General overview
@@ -125,6 +126,8 @@ cd frontend && npx ng serve                # UI on http://localhost:4200, /api p
 The dev proxy passes the browser's same-origin headers on, so the server's cross-origin check (see
 [Reference](#reference)) lets the UI on :4200 through; a page on any other port is refused.
 
+More (one test, fuzzing, seeding, a scratch data directory): [docs/development.md](docs/development.md).
+
 Tests: `./run_tests.sh` runs the backend (`go vet`, `go test -race`) and frontend (unit tests and build) checks;
 `./run_tests.sh backend` and `./run_tests.sh frontend` run one side only.
 GitHub Actions (`.github/workflows/ci.yml`) runs the same checks on every push and pull request, plus `gofmt`,
@@ -145,7 +148,8 @@ docker run -d --name process-runner -p 8080:8080 -v process-runner-data:/data \
 docker exec process-runner cat /data/initial-admin-password   # the first admin password
 ```
 
-Then open `http://<host>:8080`. The mail server, the AI provider and the log levels are set on the **Settings**
+Then open `http://<host>:8080`. Behind a TLS proxy publish the port on loopback only (`-p 127.0.0.1:8080:8080`), see
+[Running in production](docs/configuration.md#running-in-production). The mail server, the AI provider and the log levels are set on the **Settings**
 page, not with `-e`. To keep the key of the secret values outside the volume, create it once with
 `openssl rand -base64 32`, store it safely, and pass that same value on every start with `-e SECRET_KEY=<key>`
 (a different key refuses to start), see
@@ -169,6 +173,8 @@ The full guide is in [docs/configuration.md](docs/configuration.md):
 
 - [Server](docs/configuration.md#server): environment variables (`ADDR`, `DATA_DIR`, `SECRET_KEY`, `COOKIE_SECURE`), TLS proxy,
   backup
+- [Running in production](docs/configuration.md#running-in-production): nginx and Caddy, Docker, systemd, health check,
+  [growth of the data](docs/configuration.md#growth)
 - [Authentication and sessions](docs/configuration.md#authentication-and-sessions): login cookie, passwords, first
   admin, reverse proxy
 - [Security model](docs/configuration.md#security-model): what each role may do, scripts, untrusted data, outgoing

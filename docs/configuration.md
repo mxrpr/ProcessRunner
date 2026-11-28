@@ -3,6 +3,7 @@
 [Back to README](../README.md)
 
 - [Server](#server)
+- [Running in production](#running-in-production)
 - [Authentication and sessions](#authentication-and-sessions)
 - [Security model](#security-model)
 - [Settings](#settings)
@@ -91,6 +92,131 @@ The API also refuses cross-origin and non-JSON requests, and a reverse proxy mus
   They are not read again, so delete them once you have checked the result. A file that cannot be read stops
   the start with an error naming it, and nothing is imported. An older server version does not read
   `runner.db`.
+
+## Running in production
+
+The server speaks plain HTTP and keeps all state in one `DATA_DIR`. For anything beyond your own machine:
+
+| Do | Why |
+|---|---|
+| Put a TLS reverse proxy in front, set `COOKIE_SECURE=true` | passwords and the session cookie are not encrypted otherwise, see [Server](#server) |
+| Listen on loopback: `ADDR=127.0.0.1:8080` (Docker: `-p 127.0.0.1:8080:8080`) | only the proxy can reach the server; a plain `-p 8080:8080` publishes it on every interface |
+| Pass `Host` on unchanged | the cross-origin check compares `Origin` with `Host`, see [Authentication and sessions](#authentication-and-sessions) |
+| Run one server per `DATA_DIR` | the server takes no lock on `DATA_DIR`: a second one would not be refused, and both would fire every timer, and both would write to the same files |
+| Check `GET /healthz` | 200 when the database answers, else 503; no login. Point the proxy or an uptime monitor at it |
+| Give `SECRET_KEY` through the environment | the key stays out of `DATA_DIR` and its backups, see [Secrets](#secrets) |
+| Set up [backups](#data-directory-and-backup) and, if runs pile up, [Retention](#retention) | see [Growth](#growth) |
+
+**nginx** (TLS terminated here; `proxy_read_timeout` is long because a manual run finishes inside its request):
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name runner.example.com;
+    ssl_certificate     /etc/ssl/runner.example.com.pem;
+    ssl_certificate_key /etc/ssl/runner.example.com.key;
+
+    client_max_body_size 4m;          # the API takes up to 4 MiB, a webhook up to 1 MiB
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;  # unchanged; use $http_host when the public port is not 443
+        proxy_read_timeout 1h;        # a run in a request may take minutes
+    }
+}
+```
+
+**Caddy** (gets the certificate itself, passes `Host` and the other request headers on unchanged):
+
+```
+runner.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+`proxy_cookie_flags` is not needed: with `COOKIE_SECURE=true` the server sets `Secure` on the cookie itself.
+Do not hide `Origin` or `Sec-Fetch-Site` from the server.
+
+**Docker behind the proxy:**
+
+```sh
+docker run -d --name process-runner -p 127.0.0.1:8080:8080 -v process-runner-data:/data \
+  --env-file /etc/process-runner.env --log-opt max-size=10m --log-opt max-file=3 process-runner
+```
+
+`/etc/process-runner.env` (mode 0600) holds `COOKIE_SECURE=true` and `SECRET_KEY=<key>`. Use `--env-file`, not `-e`
+for the key: `docker inspect` and `ps` show `-e` values. Without `--log-opt` the server log grows without
+limit, see [Logging](#logging). The image's `HEALTHCHECK` already calls `/healthz`.
+
+**systemd** (without Docker; build the server first with `cd backend && go build -o bpmn-runner .` and the UI with
+`cd frontend && npx ng build`):
+
+```ini
+[Unit]
+Description=ProcessRunner
+After=network.target
+
+[Service]
+User=processrunner
+WorkingDirectory=/opt/process-runner/backend
+ExecStart=/opt/process-runner/backend/bpmn-runner
+Environment=ADDR=127.0.0.1:8080 COOKIE_SECURE=true DATA_DIR=/var/lib/process-runner
+EnvironmentFile=/etc/process-runner.env
+StateDirectory=process-runner
+Restart=on-failure
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- `WorkingDirectory` is `backend/`, so the default `STATIC_DIR` (`../frontend/dist/frontend/browser`) finds the UI.
+- `/etc/process-runner.env` (owner root, mode 0600) holds the line `SECRET_KEY=<key>`.
+- `StateDirectory` creates `/var/lib/process-runner` for `User`. Scripts run as that user too, see
+  [Security model](#security-model).
+- On SIGTERM the server cancels its runs and stops within about 3 s, so `TimeoutStopSec=10` is plenty.
+  A run that was cut off is marked `failed` at the next start.
+- The log goes to the journal: `journalctl -u process-runner`.
+
+**Things behind a proxy:**
+
+- **Login limit:** all clients share the proxy's address, see [Authentication and sessions](#authentication-and-sessions).
+- **Webhook URL:** the editor builds the URL it shows from the address of the browser page (`location.origin` plus
+  `/api/hooks/<token>`). Open the editor under the public name, or the URL names an internal host: then replace
+  the host by hand. A sub-path (`https://example.com/runner/`) is not supported: the UI and the API sit at the root of
+  the host (`<base href="/">`, `/api/...`), so give the server its own host name.
+- **Webhooks and the proxy:** the sender's `POST` goes through the same proxy, so it needs the same TLS name. Do not
+  put a login or IP filter in front of `/api/hooks/` unless the sender can pass it.
+
+### Growth
+
+Nothing is deleted by itself, except the log files that rotate. Where `DATA_DIR` grows:
+
+| What | Grows with | Limit |
+|---|---|---|
+| `runs` in `runner.db` | every run, with every step's inputs and outputs (large for loops and `for_each`) | none until [Retention](#retention) is set |
+| process versions | every save that changes the name or XML | none: kept forever, also of deleted processes |
+| settings history | every change on the Settings page | none: kept forever (the page shows the newest 200) |
+| process logs, `DATA_DIR/logs/` | every run, at the process's log level | 5 MiB per process plus one rotated `.log.1`; the number of files grows with the number of processes. [Retention](#retention) deletes files not written to within the window; a deleted process keeps its files until then |
+| `runner.db-wal` | writes between checkpoints | SQLite shrinks it by itself |
+| `runner.db.pre-v<N>` | one per schema upgrade | kept until you delete it, see [Data directory and backup](#data-directory-and-backup) |
+| backups | one full copy of `runner.db` per [`scripts/backup.sh`](#data-directory-and-backup) run | the copies of the last 14 days (or the days you give): about 14 times the database size, plus the logs archives |
+| the server log | every request and run | `start.sh` rotates at 10 MB at a start; Docker and systemd need their own limit |
+
+**Look at it:**
+
+```sh
+ls -lh "$DATA_DIR"/runner.db*      # the database and its WAL
+du -sh "$DATA_DIR"/logs            # the process logs
+sqlite3 "$DATA_DIR"/runner.db "SELECT count(*) FROM runs"   # number of runs
+```
+
+The dashboard shows the free space of the `DATA_DIR` disk. In Docker: `docker exec process-runner du -sh /data`.
+
+To bound the growth, set **Settings → Retention** (`runRetentionDays`), see [Retention](#retention). It deletes
+runs and old log files; the database file itself does not get smaller, as SQLite reuses the freed pages for new
+runs. To give the space back, stop the server, back up, and run `sqlite3 runner.db VACUUM` (it needs free disk
+space of about the size of the database).
 
 ## Authentication and sessions
 
