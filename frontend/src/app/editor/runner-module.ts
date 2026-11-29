@@ -2,11 +2,18 @@
 // diagram-js services are untyped (`any`) in bpmn-js's own typings, so they are typed loosely here too.
 import { is } from 'bpmn-js/lib/util/ModelUtil';
 import { entryHtml } from './element-style';
-import { hasParams, RUNNER_TYPES, RunnerTypeDef } from './runner-types';
+import { hasParams, RUNNER_TYPES, RunnerTypeDef, runnerTypeOf } from './runner-types';
 
 /** Modeler config key `runner`: editors may not save bash/pwsh steps, so they do not get the tool. */
 export interface RunnerConfig {
   allowScript: boolean;
+  /** Opens the data mapping of a runner element: its context pad entry "Map data" and a double-click on it. */
+  mapData?: (element: any) => void;
+}
+
+/** Whether the element is one of our types, so it has a data mapping (not a label, flow or comment). */
+function mapsData(element: any): boolean {
+  return element.type !== 'label' && !!runnerTypeOf(element.businessObject);
 }
 
 function allowedTypes(config: RunnerConfig | undefined): RunnerTypeDef[] {
@@ -108,6 +115,7 @@ class RunnerContextPadProvider {
     'elementFactory',
     'bpmnFactory',
     'autoPlace',
+    'eventBus',
     'config.runner',
   ];
 
@@ -117,10 +125,18 @@ class RunnerContextPadProvider {
     private elementFactory: any,
     private bpmnFactory: any,
     private autoPlace: any,
+    eventBus: any,
     private config: RunnerConfig | undefined,
   ) {
     // Lower priority than the default provider (1000) so we run after it and can trim its entries.
     contextPad.registerProvider(500, this);
+    // Before bpmn-js's label editing (1000): a double-click on a runner shape opens its mapping instead of editing
+    // its name; on an external label (events, gateways) it still edits the name. Task names: the E key.
+    eventBus.on('element.dblclick', 1500, (e: { element: any }) => {
+      if (!this.config?.mapData || !mapsData(e.element)) return;
+      this.config.mapData(e.element);
+      return false;
+    });
   }
 
   getContextPadEntries(element: any) {
@@ -128,6 +144,15 @@ class RunnerContextPadProvider {
       const kept: Record<string, unknown> = {};
       for (const key of ['connect', 'delete']) {
         if (entries[key]) kept[key] = entries[key];
+      }
+      const mapData = this.config?.mapData;
+      if (mapData && mapsData(element)) {
+        kept['runner-map-data'] = {
+          group: 'edit',
+          className: 'bpmn-icon-data-input',
+          title: 'Map data',
+          action: { click: () => mapData(element) },
+        };
       }
       if (
         element.type === 'label' ||

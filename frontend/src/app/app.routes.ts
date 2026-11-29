@@ -25,6 +25,7 @@ export const routes: Routes = [
       { path: 'processes/:id/runs', component: RunList },
       { path: 'runs', component: RunList },
       { path: 'runs/:id', component: RunView },
+      { path: 'help', loadComponent: () => import('./help/help').then((m) => m.Help) },
       { path: 'users', component: Users, canActivate: [adminGuard] },
       { path: 'secrets', component: Secrets, canActivate: [adminGuard] },
       { path: 'settings', component: Settings, canActivate: [adminGuard] },

@@ -50,15 +50,34 @@ describe('ProcessData', () => {
     TestBed.inject(Api).me.set({ username: 'ed', role: 'editor' });
   });
 
-  it('loads and saves the data of its process', () => {
+  it('loads and saves the data of its process, and emits it once saved', () => {
     const f = create();
+    const saved: unknown[] = [];
+    f.componentInstance.saved.subscribe((d) => saved.push(d));
     http.expectOne({ method: 'GET', url: '/api/processes/a%20b/data' }).flush({ x: '1', y: '2' });
     f.detectChanges();
     button(f, 'Save data')!.click();
     const put = http.expectOne({ method: 'PUT', url: '/api/processes/a%20b/data' });
     expect(put.request.body).toEqual({ x: '1', y: '2' });
+    expect(saved).toEqual([]);
     put.flush(null);
+    expect(saved).toEqual([{ x: '1', y: '2' }]);
     http.verify();
+  });
+
+  it('emits nothing when the save fails', () => {
+    const f = create();
+    const saved: unknown[] = [];
+    f.componentInstance.saved.subscribe((d) => saved.push(d));
+    http.expectOne('/api/processes/a%20b/data').flush({ x: '1' });
+    f.detectChanges();
+    button(f, 'Save data')!.click();
+    http
+      .expectOne({ method: 'PUT', url: '/api/processes/a%20b/data' })
+      .flush({ error: 'disk full' }, { status: 500, statusText: 'Server Error' });
+    f.detectChanges();
+    expect(saved).toEqual([]);
+    expect(f.nativeElement.textContent).toContain('disk full');
   });
 
   it('offers no save after a failed load, so the stored data cannot be overwritten', () => {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stops the BPMN runner server started by start.sh.
+# Stops the Process Runner server started by start.sh.
 set -euo pipefail
 cd "$(dirname "$0")"
 PID=backend/data/server.pid

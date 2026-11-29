@@ -15,7 +15,8 @@ type is needed. The example below shows it for kind `http`, the way `http_reques
    `kind="http"` → `http_request`. In `checkNode`, add a `case` for save checks: required settings, number limits
    with `checkInt`, and `wantOut(n, 1)` for exactly one outgoing flow.
 2. `io.go`: add the element's parameters to `ioSpecs`: input names (`in`), output names (`out`), and the
-   flags `extraIn`/`extraOut` (user-named parameters) and `kv` (`key=value` outputs). Validation, conversion and
+   flags `extraIn`/`extraOut` (user-named parameters) and `kv` (`key=value` outputs). The editor's badges and
+   data-flow lines (`app/editor/data-flow.ts`) read the same mapping, so a new element shows up there without code. Validation, conversion and
    the input/output mapping then work automatically.
 3. `engine.go`: in the step switch of `execNode`, add a `case` that calls your step function. It receives the
    resolved inputs (`in`) and returns `results`, a map from output name to value, and an error. `mapOutputs` writes the

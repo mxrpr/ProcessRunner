@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds and starts the BPMN runner server in the background.
+# Builds and starts the Process Runner server in the background.
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p backend/data

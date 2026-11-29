@@ -1,4 +1,4 @@
-"""Create or update example processes in a running bpmn-runner through its API.
+"""Create or update example processes in a running Process Runner through its API.
 Usage: python3 scripts/seed.py http://127.0.0.1:8080 <admin user> <password>
 Processes are matched by name, so re-running updates them (and resets their data)."""
 import json, sys, http.cookiejar, urllib.request

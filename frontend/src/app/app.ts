@@ -9,7 +9,7 @@ import { Api, errorText } from './api';
     @if (api.me(); as me) {
       <div class="shell">
         <aside class="sidebar">
-          <a class="brand" routerLink="/">BPMN Runner</a>
+          <a class="brand" routerLink="/">Process Runner</a>
           <nav aria-label="Main">
             <a routerLink="/" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }"
               >Dashboard</a
@@ -21,6 +21,7 @@ import { Api, errorText } from './api';
               <a routerLink="/secrets" routerLinkActive="active">Secrets</a>
               <a routerLink="/settings" routerLinkActive="active">Settings</a>
             }
+            <a routerLink="/help" routerLinkActive="active">Help</a>
           </nav>
         </aside>
         <div class="main-col">

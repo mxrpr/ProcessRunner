@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -104,28 +105,29 @@ func TestCheckIOErrors(t *testing.T) {
 		return withIO("scriptTask", "t", "", append([]string{in("script", "text", "echo")}, io...)...)
 	}
 	cases := map[string]struct{ task, want string }{
-		"input twice":       {bash(in("a", "text", "1"), in("a", "text", "2")), "input a is set twice"},
-		"unknown input":     {withIO("sendTask", "t", "", in("cc", "text", "x")), `has no input "cc"`},
-		"bad extra name":    {bash(in("a b", "text", "1")), `input name "a b" must be`},
-		"script from data":  {withIO("scriptTask", "t", "", in("script", "data", "k")), "input script must be text"},
-		"bad data key":      {withIO("sendTask", "t", "", in("to", "data", "a b")), `input to: data key "a b" must be`},
-		"empty data key":    {withIO("sendTask", "t", "", in("to", "data", "")), `input to: data key "" must be`},
-		"bad source":        {withIO("sendTask", "t", "", in("to", "file", "x")), `source must be data or text, not "file"`},
-		"output twice":      {bash(out("stdout", "a"), out("stdout", "b")), "output stdout is set twice"},
-		"kv:* to a key":     {bash(out("kv:*", "x")), `output kv:* can only be saved to *, not to "x"`},
-		"unknown output":    {bash(out("reply", "x")), `has no output "reply"`},
-		"kv on send_mail":   {withIO("sendTask", "t", "", out("kv:a", "a")), `has no output "kv:a"`},
-		"bad kv name":       {bash(out("kv:a b", "x")), `has no output "kv:a b"`},
-		"bad output key":    {bash(out("stdout", "a b")), `output stdout: data key "a b" must be`},
-		"star key":          {bash(out("stdout", "*")), `output stdout: data key "*" must be`},
-		"two outputs, key":  {bash(out("stdout", "a"), out("kv:x", "a")), "data key a is the target of two outputs"},
-		"call kv output":    {withIO("callActivity", "t", `r:process="b"`, out("kv:x", "a")), `has no output "kv:x"`},
-		"call bad input":    {withIO("callActivity", "t", `r:process="b"`, in("a=b", "data", "x")), `input name "a=b" must be`},
-		"stop has no input": {doc(start, withIO("endEvent", "stop", "", in("x", "text", "")), flow("start", "stop")), `has no input "x"`},
-		"empty script":      {withIO("scriptTask", "t", `r:script="old"`, in("script", "text", " ")), "script is empty"},
-		"no script":         {withIO("scriptTask", "t", `r:script="old"`), "script is empty"},
-		"empty prompt":      {withIO("serviceTask", "t", `r:kind="ai"`, in("prompt", "data", "")), `input prompt: data key "" must be`},
-		"no prompt":         {withIO("serviceTask", "t", `r:kind="ai" r:prompt="old"`, in("system", "text", "s")), "prompt is empty"},
+		"input twice":      {bash(in("a", "text", "1"), in("a", "text", "2")), "input a is set twice"},
+		"unknown input":    {withIO("sendTask", "t", "", in("cc", "text", "x")), `has no input "cc"`},
+		"bad extra name":   {bash(in("a b", "text", "1")), `input name "a b" must be`},
+		"script from data": {withIO("scriptTask", "t", "", in("script", "data", "k")), "input script must be text"},
+		"bad data key":     {withIO("sendTask", "t", "", in("to", "data", "a b")), `input to: data key "a b" must be`},
+		"empty data key":   {withIO("sendTask", "t", "", in("to", "data", "")), `input to: data key "" must be`},
+		"bad source":       {withIO("sendTask", "t", "", in("to", "file", "x")), `source must be data or text, not "file"`},
+		"output twice":     {bash(out("stdout", "a"), out("stdout", "b")), "output stdout is set twice"},
+		"kv:* to a key":    {bash(out("kv:*", "x")), `output kv:* can only be saved to *, not to "x"`},
+		"unknown output":   {bash(out("reply", "x")), `has no output "reply"`},
+		"kv on send_mail":  {withIO("sendTask", "t", "", out("kv:a", "a")), `has no output "kv:a"`},
+		"bad kv name":      {bash(out("kv:a b", "x")), `has no output "kv:a b"`},
+		"bad output key":   {bash(out("stdout", "a b")), `output stdout: data key "a b" must be`},
+		"star key":         {bash(out("stdout", "*")), `output stdout: data key "*" must be`},
+		"two outputs, key": {bash(out("stdout", "a"), out("kv:x", "a")), "data key a is the target of two outputs"},
+		"call kv output":   {withIO("callActivity", "t", `r:process="b"`, out("kv:x", "a")), `has no output "kv:x"`},
+		"call bad input":   {withIO("callActivity", "t", `r:process="b"`, in("a=b", "data", "x")), `input name "a=b" must be`},
+		"bad return name":  {doc(start, withIO("endEvent", "stop", "", in("a b", "data", "x")), flow("start", "stop")), `input name "a b" must be`},
+		"bad param name":   {doc(withIO("startEvent", "start", "", out("a b", "a")), stop, flow("start", "stop")), `has no output "a b"`},
+		"empty script":     {withIO("scriptTask", "t", `r:script="old"`, in("script", "text", " ")), "script is empty"},
+		"no script":        {withIO("scriptTask", "t", `r:script="old"`), "script is empty"},
+		"empty prompt":     {withIO("serviceTask", "t", `r:kind="ai"`, in("prompt", "data", "")), `input prompt: data key "" must be`},
+		"no prompt":        {withIO("serviceTask", "t", `r:kind="ai" r:prompt="old"`, in("system", "text", "s")), "prompt is empty"},
 	}
 	for name, c := range cases {
 		x := c.task
@@ -255,6 +257,41 @@ func TestEngineIOCall(t *testing.T) {
 	if st := run.Steps[1]; !reflect.DeepEqual(st.Inputs, map[string]string{"x": "2", "label": "n2"}) ||
 		!reflect.DeepEqual(st.Outputs, map[string]string{"res": "4-n2"}) {
 		t.Errorf("call step = %+v", st)
+	}
+}
+
+// The declared parameters of a start and return values of a stop are for the editor only: a run writes no
+// parameter, a missing return value does not fail it, and a call maps its data as before.
+func TestEngineDeclaredParamsRunAsBefore(t *testing.T) {
+	s := newStore(t, map[string]string{"n": "2"})
+	b := saveProcess(t, s, doc(withIO("startEvent", "start", "", out("x", "x"), out("unused", "unused")),
+		withIO("serviceTask", "t", `r:kind="set"`, in("y", "calc", "${x} * 2")),
+		withIO("endEvent", "stop", "", in("y", "data", "y"), in("never", "data", "never")),
+		flow("start", "t"), flow("t", "stop")))
+	run, data := mustRun(t, s, oneStep(withIO("callActivity", "t", `r:process="`+b+`"`, in("x", "data", "n"), out("y", "res"))))
+	if run.Status != "ok" || !reflect.DeepEqual(data, map[string]string{"n": "2", "res": "4"}) {
+		t.Errorf("run = %s data=%v", runJSON(t, run), data)
+	}
+	callee, err := s.LoadData(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]string{"x": "2", "y": "4"}; !reflect.DeepEqual(callee, want) {
+		t.Errorf("callee data = %v, want %v", callee, want)
+	}
+	// Run on its own: the declared parameter p is not created, and the missing return value q does not fail it.
+	g, err := parseBPMN(doc(withIO("startEvent", "start", "", out("p", "p")), withIO("endEvent", "stop", "", in("q", "data", "q")),
+		flow("start", "stop")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run2 := execute(context.Background(), s, g, Process{ID: "p1", Name: "p1"}, "tester", true, allAdmins)
+	d, err := s.LoadData("p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run2.Status != "ok" || !reflect.DeepEqual(d, map[string]string{"n": "2", "res": "4"}) {
+		t.Errorf("run = %s data=%v", runJSON(t, run2), d)
 	}
 }
 

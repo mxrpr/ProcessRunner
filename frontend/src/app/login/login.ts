@@ -10,7 +10,7 @@ import { Api, errorText } from '../api';
   template: `
     <div class="login-page">
       <form class="card login-card" (ngSubmit)="submit()">
-        <h1>BPMN Runner</h1>
+        <h1>Process Runner</h1>
         <p class="muted">Sign in to continue.</p>
         <label class="field"
           >User <input name="username" [(ngModel)]="username" required autocomplete="username"

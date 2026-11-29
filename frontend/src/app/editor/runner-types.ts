@@ -43,9 +43,13 @@ export interface RunnerTypeDef {
   // Parameters, mapped in runner:io (README "Parameters"; the backend has the same list in io.go).
   inputs: InputDef[];
   outputs: string[];
-  /** User-named inputs: env vars of a script, callee data keys of a call or for_each. */
+  /** What each fixed output holds, shown next to its name (frontend only). */
+  outputHints?: Record<string, string>;
+  /** User-named inputs: env vars of a script, callee data keys of a call or for_each, the declared return values
+   * of a stop (source data; documentation only, the engine ignores them). */
   extraInputs?: boolean;
-  /** User-named outputs: callee data keys of a call or for_each. */
+  /** User-named outputs: callee data keys of a call or for_each, the declared parameters of a start or timer
+   * start (key = name; documentation only, a run writes none). */
   extraOutputs?: boolean;
   /** kv:<name> and kv:* outputs from the key=value lines of the output text. */
   kv?: boolean;
@@ -71,6 +75,7 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     fields: [],
     inputs: [],
     outputs: [],
+    extraOutputs: true,
   },
   {
     type: 'timer_start',
@@ -81,6 +86,7 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     fields: ['timeCycle'],
     inputs: [],
     outputs: [],
+    extraOutputs: true,
   },
   {
     type: 'webhook_start',
@@ -91,6 +97,7 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     fields: [],
     inputs: [],
     outputs: ['body', 'method'],
+    outputHints: { body: 'request body text', method: 'HTTP method of the request' },
     outputPrefixes: ['json:', 'header:', 'query:'],
   },
   {
@@ -101,6 +108,7 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     fields: [],
     inputs: [],
     outputs: [],
+    extraInputs: true,
   },
   {
     type: 'if',
@@ -139,11 +147,12 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     title: 'Send mail',
     fields: [],
     inputs: [
-      { name: 'to', label: 'To' },
-      { name: 'subject', label: 'Subject' },
-      { name: 'body', label: 'Body', rows: 5 },
+      { name: 'to', label: 'Recipient address (To)' },
+      { name: 'subject', label: 'Mail subject' },
+      { name: 'body', label: 'Mail text (body)', rows: 5 },
     ],
     outputs: ['status'],
+    outputHints: { status: '"sent" once sent' },
   },
   {
     type: 'run_bash_ps',
@@ -151,8 +160,13 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     icon: 'bpmn-icon-script-task',
     title: 'Run bash / pwsh',
     fields: ['shell', 'timeoutSec'],
-    inputs: [{ name: 'script', label: 'Script', raw: true, rows: 8 }],
+    inputs: [{ name: 'script', label: 'Script text', raw: true, rows: 8 }],
     outputs: ['stdout', 'stderr', 'exitCode'],
+    outputHints: {
+      stdout: 'script output text',
+      stderr: 'script error text',
+      exitCode: 'exit code, 0 = success',
+    },
     extraInputs: true,
     kv: true,
   },
@@ -174,8 +188,9 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     icon: 'bpmn-icon-sequential-mi-marker',
     title: 'For each (call a process per item)',
     fields: ['process', 'separator', 'itemKey', 'indexKey', 'maxItems'],
-    inputs: [{ name: 'items', label: 'Items (JSON array, lines or commas)', rows: 3 }],
+    inputs: [{ name: 'items', label: 'Items to loop over (JSON array, lines or commas)', rows: 3 }],
     outputs: ['count'],
+    outputHints: { count: 'number of items' },
     extraInputs: true,
     extraOutputs: true,
     outputPrefixes: ['collect:'],
@@ -187,10 +202,16 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     title: 'Receive mail',
     fields: ['timeoutSec', 'pollSec'],
     inputs: [
-      { name: 'from', label: 'From contains (optional)' },
-      { name: 'subject', label: 'Subject contains (optional)' },
+      { name: 'from', label: 'Sender contains (optional filter)' },
+      { name: 'subject', label: 'Subject contains (optional filter)' },
     ],
     outputs: ['from', 'subject', 'body', 'date'],
+    outputHints: {
+      from: 'sender address',
+      subject: 'mail subject',
+      body: 'mail text',
+      date: 'date received, UTC',
+    },
   },
   {
     type: 'ai_prompt',
@@ -200,10 +221,11 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     title: 'AI prompt',
     fields: ['timeoutSec'],
     inputs: [
-      { name: 'system', label: 'System prompt (optional)', rows: 3 },
-      { name: 'prompt', label: 'Prompt', rows: 8 },
+      { name: 'system', label: 'System prompt (optional: role and rules)', rows: 3 },
+      { name: 'prompt', label: 'Prompt (the question or task)', rows: 8 },
     ],
     outputs: ['reply'],
+    outputHints: { reply: 'the answer of the AI' },
     kv: true,
   },
   {
@@ -214,12 +236,13 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     title: 'HTTP request',
     fields: ['timeoutSec', 'authSecret', 'authHeader', 'authPrefix'],
     inputs: [
-      { name: 'url', label: 'URL' },
-      { name: 'method', label: 'Method (default GET)' },
-      { name: 'headers', label: 'Headers (one Name: value per line)', rows: 3 },
-      { name: 'body', label: 'Body', rows: 5 },
+      { name: 'url', label: 'URL to call' },
+      { name: 'method', label: 'HTTP method (default GET)' },
+      { name: 'headers', label: 'Request headers (one Name: value per line)', rows: 3 },
+      { name: 'body', label: 'Request body', rows: 5 },
     ],
     outputs: ['status', 'body'],
+    outputHints: { status: 'HTTP status code', body: 'response body text' },
     outputPrefixes: ['json:', 'header:'],
   },
   {
@@ -241,8 +264,9 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     icon: 'bpmn-icon-screw-wrench',
     title: 'Transform text (JSON, regex, split...)',
     fields: ['op', 'arg', 'arg2'],
-    inputs: [{ name: 'value', label: 'Value' }],
+    inputs: [{ name: 'value', label: 'Text to transform' }],
     outputs: ['result'],
+    outputHints: { result: 'the changed text' },
   },
   {
     type: 'wait',
@@ -252,16 +276,17 @@ export const RUNNER_TYPES: RunnerTypeDef[] = [
     title: 'Wait (seconds or until a time)',
     fields: [],
     inputs: [
-      { name: 'seconds', label: 'Seconds (max 3600; set this or Until)' },
+      { name: 'seconds', label: 'Seconds to wait (max 3600; set this or Until)' },
       { name: 'until', label: 'Until HH:MM (server time, next occurrence, max 1 h away)' },
     ],
     outputs: ['waitedSec'],
+    outputHints: { waitedSec: 'seconds waited' },
   },
 ];
 
 /** Whether elements of this type have parameters, mapped in runner:io. */
 export function hasParams(def: RunnerTypeDef): boolean {
-  return def.inputs.length + def.outputs.length > 0 || !!def.extraInputs;
+  return def.inputs.length + def.outputs.length > 0 || !!(def.extraInputs || def.extraOutputs);
 }
 
 /** BPMN types whose runner:kind picks our type. */

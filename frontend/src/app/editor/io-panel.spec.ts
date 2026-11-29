@@ -74,7 +74,7 @@ describe('IoPanel', () => {
       in: [{ name: 'to', source: 'text', value: 'a@b.c' }],
       out: [],
     });
-    const source = field('To: source') as unknown as HTMLSelectElement;
+    const source = field('Recipient address (To): where the value comes from') as unknown as HTMLSelectElement;
     source.value = 'data';
     source.dispatchEvent(new Event('change'));
     expect(emitted).toEqual([{ in: [{ name: 'to', source: 'data', value: '' }], out: [] }]);
@@ -89,12 +89,12 @@ describe('IoPanel', () => {
     expect(titles).toEqual(['Values to set']);
     expect(el.textContent).toContain('Data key · Kind · Value');
     expect(el.textContent).toContain('a row can use values set above it');
-    const source = field('total: source') as unknown as HTMLSelectElement;
+    const source = field('total: where the value comes from') as unknown as HTMLSelectElement;
     expect(source.value).toBe('calc');
     expect([...source.options].map((o) => [o.value, o.textContent?.trim()])).toEqual([
-      ['text', 'value'],
-      ['data', 'copy of data key'],
-      ['calc', 'calculation'],
+      ['text', 'Fixed value'],
+      ['data', 'Copy of data key'],
+      ['calc', 'Calculation'],
     ]);
     expect(field('New input name').placeholder).toBe('data key to set');
     expect(button('Add input')).toBeUndefined();
@@ -119,10 +119,10 @@ describe('IoPanel', () => {
     const titles = [...el.querySelectorAll('summary')].map((s) => s.textContent?.trim());
     expect(titles).toEqual(['Inputs', 'Outputs']);
     expect(el.textContent).not.toContain('Data key · Kind · Value');
-    const options = [...(field('To: source') as unknown as HTMLSelectElement).options];
+    const options = [...(field('Recipient address (To): where the value comes from') as unknown as HTMLSelectElement).options];
     expect(options.map((o) => [o.value, o.textContent?.trim()])).toEqual([
-      ['text', 'text'],
-      ['data', 'data key'],
+      ['text', 'Fixed text'],
+      ['data', 'From data key'],
     ]);
   });
 
@@ -164,7 +164,8 @@ describe('IoPanel', () => {
 
   it('offers body, method and json:, header: and query: outputs for a webhook start, and no inputs', () => {
     const { el, emitted, button, field } = create('webhook_start', { in: [], out: [] });
-    expect(el.textContent).toContain('No inputs.');
+    const titles = [...el.querySelectorAll('summary')].map((s) => s.textContent?.trim());
+    expect(titles).toEqual(['Outputs']);
     expect(field('body: data key')).toBeTruthy();
     expect(field('method: data key')).toBeTruthy();
     const kind = field('New output kind') as unknown as HTMLSelectElement;
@@ -190,5 +191,58 @@ describe('IoPanel', () => {
       { in: [], out: [{ name: 'y', key: 'y' }] },
       { in: [], out: [{ name: 'collect:y', key: 'y' }] },
     ]);
+  });
+  it('declares start parameters saved under their own name, with no Inputs card', () => {
+    const { f, el, emitted, button, field } = create('timer_start', {
+      in: [],
+      out: [{ name: 'customer', key: 'customer' }],
+    });
+    const titles = [...el.querySelectorAll('summary')].map((s) => s.textContent?.trim());
+    expect(titles).toEqual(['Parameters']);
+    expect(field('New output name').placeholder).toBe('data key the process expects');
+    field('New output name').value = 'customer';
+    button('Add parameter').click();
+    f.detectChanges();
+    expect(el.textContent).toContain('Output "customer" exists already.');
+    field('New output name').value = 'id';
+    button('Add parameter').click();
+    expect(emitted).toEqual([
+      {
+        in: [],
+        out: [
+          { name: 'customer', key: 'customer' },
+          { name: 'id', key: 'id' },
+        ],
+      },
+    ]);
+  });
+
+  it('declares stop return values as data keys, with no Outputs card', () => {
+    const { el, emitted, button, field } = create('stop', { in: [], out: [] });
+    const titles = [...el.querySelectorAll('summary')].map((s) => s.textContent?.trim());
+    expect(titles).toEqual(['Return values']);
+    field('New input name').value = 'total';
+    button('Add return value').click();
+    expect(emitted).toEqual([{ in: [{ name: 'total', source: 'data', value: 'total' }], out: [] }]);
+  });
+
+  it('suggests the parameters and return values of the called process that are not used yet', () => {
+    const f = TestBed.createComponent(IoPanel);
+    f.componentRef.setInput(
+      'def',
+      RUNNER_TYPES.find((t) => t.type === 'call_process')!,
+    );
+    f.componentRef.setInput('io', { in: [{ name: 'a', source: 'data', value: 'x' }], out: [] });
+    f.componentRef.setInput('suggestIn', ['a', 'b']);
+    f.componentRef.setInput('suggestOut', ['r1', 'r2']);
+    f.detectChanges();
+    const el = f.nativeElement as HTMLElement;
+    const options = (list: string) =>
+      [...el.querySelectorAll(`#${list} option`)].map((o) => (o as HTMLOptionElement).value);
+    expect(el.querySelector('[aria-label="New input name"]')?.getAttribute('list')).toBe(
+      'io-new-in',
+    );
+    expect(options('io-new-in')).toEqual(['b']);
+    expect(options('io-new-out')).toEqual(['r1', 'r2']);
   });
 });

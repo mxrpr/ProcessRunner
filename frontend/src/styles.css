@@ -518,6 +518,217 @@ app-editor {
   height: 8px;
   border-radius: 50%;
 }
+/* Process data on the canvas (editor/data-overlay.ts); top right, clear of the palette (top left) and the bpmn.io logo
+   (bottom right). Faded until hovered, so the diagram under it stays visible. */
+.data-overlay {
+  position: absolute;
+  top: var(--space-3);
+  right: var(--space-3);
+  z-index: 10;
+  max-width: 340px;
+  padding: var(--space-1) var(--space-2);
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid var(--grey-200);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  color: var(--grey-600);
+  opacity: 0.85;
+  transition: opacity 0.15s;
+}
+.data-overlay:hover,
+.data-overlay:focus-within {
+  opacity: 1;
+}
+.data-overlay summary {
+  cursor: pointer;
+}
+.data-overlay-scroll {
+  max-height: 240px;
+  overflow: auto;
+  margin-top: var(--space-1);
+}
+.data-overlay table {
+  border-collapse: collapse;
+}
+.data-overlay th {
+  text-align: left;
+  font-weight: 600;
+}
+.data-overlay th,
+.data-overlay td {
+  max-width: 160px;
+  padding: 1px var(--space-2) 1px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.data-overlay td {
+  color: var(--grey-800);
+}
+.data-overlay .empty {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  text-align: left;
+}
+/* Visual parameter mapping (editor/io-mapper.ts): inputs | data keys | outputs, the lines drawn in the gaps. */
+.io-mapper {
+  width: min(960px, 95vw);
+  max-height: 90vh;
+  padding: var(--space-4);
+  border: 1px solid var(--grey-200);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.io-mapper::backdrop {
+  background: rgba(23, 26, 31, 0.35);
+}
+.io-mapper .hint,
+.io-mapper .error {
+  margin: 0 0 var(--space-3);
+}
+.mapper-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-2);
+}
+.mapper-head h3 {
+  margin: 0;
+}
+.mapper {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0 72px;
+  margin-bottom: var(--space-3);
+}
+.mapper-lines {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.mapper-line {
+  fill: none;
+  stroke-width: 2;
+}
+.mapper-line-in {
+  stroke: var(--accent);
+}
+.mapper-line-out {
+  stroke: var(--ok);
+}
+.mapper-arrow-in path {
+  fill: var(--accent);
+}
+.mapper-arrow-out path {
+  fill: var(--ok);
+}
+.mapper-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.mapper-col h4 {
+  margin: 0;
+  font-size: 13px;
+  color: var(--grey-600);
+}
+.mapper-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 34px;
+  padding: var(--space-1) var(--space-2);
+  background: var(--grey-0);
+  border: 1px solid var(--grey-200);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+.mapper-row[draggable='true'] {
+  cursor: grab;
+}
+.mapper-row.selected {
+  border-color: var(--accent);
+  box-shadow: var(--focus);
+}
+.mapper-label {
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--grey-800);
+  background: none;
+  border: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+button.mapper-label {
+  cursor: pointer;
+}
+.mapper-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--grey-600);
+}
+/* The inline mapping in the narrow Properties panel: one row per port, the select on its own line. */
+.mapper-inline {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+.mapper-inline h4 {
+  margin: var(--space-2) 0 0;
+  font-size: 13px;
+  color: var(--grey-600);
+}
+.mapper-inline .mapper-row {
+  flex-wrap: wrap;
+}
+.mapper-inline .mapper-row select {
+  flex-basis: 100%;
+}
+.mapper-inline > .btn {
+  align-self: flex-start;
+}
+/* The "?" at a Properties heading (help/help-link.ts). */
+.help-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-left: var(--space-1);
+  border: 1px solid var(--grey-200);
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--grey-600);
+  text-decoration: none;
+  vertical-align: middle;
+}
+.help-link:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+/* Help page (help/help.ts): readable line length, the element icon as in the palette. */
+.help {
+  max-width: 860px;
+}
+.help-icon {
+  display: inline-block;
+  width: 1.4em;
+  height: 1.4em;
+  font-size: 1.2em;
+  vertical-align: middle;
+}
 /* The drag preview is an outline only; a shadow there would blur it. */
 .djs-dragger * {
   filter: none;
@@ -554,6 +765,43 @@ app-editor {
 }
 .runner-grid-major {
   stroke: #d9dde3;
+}
+/* Data each element reads and writes, under it on the canvas (editor/io-badges.ts). */
+.runner-io-badge {
+  max-width: 220px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--grey-600);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.runner-io-badge div {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Data-flow lines, writer -> reader (editor/io-badges.ts): thin, dashed and muted, unlike sequence flows. */
+.runner-dataflow {
+  pointer-events: none;
+}
+.runner-dataflow-line {
+  fill: none;
+  stroke: var(--grey-400);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+.runner-dataflow-arrow path {
+  fill: var(--grey-400);
+}
+.runner-dataflow-label {
+  font-size: 10px;
+  fill: var(--grey-600);
+  text-anchor: middle;
+  paint-order: stroke;
+  stroke: var(--grey-0);
+  stroke-width: 3px;
+}
+.btn[aria-pressed='true'] {
+  background: var(--accent-soft);
 }
 .canvas svg:focus {
   outline: none;

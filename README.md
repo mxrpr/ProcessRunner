@@ -1,4 +1,4 @@
-# ProcessRunner
+# Process Runner
 
 Draw a process in the browser with BPMN shapes, and the server runs it step by step.
 
@@ -14,7 +14,7 @@ Draw a process in the browser with BPMN shapes, and the server runs it step by s
 
 ## General overview
 
-ProcessRunner lets people build small automations by drawing them instead of writing a program.
+Process Runner lets people build small automations by drawing them instead of writing a program.
 A **process** is a BPMN diagram that starts at a *start* element, follows the arrows from element to element,
 and ends at a *stop* element. Each **element** does one operation, such as checking a condition, running a
 script, sending a mail or asking an AI. Each process has its own **data**, a key/value store. Elements read
@@ -47,11 +47,19 @@ In the editor each element type has its own icon, and its shape and palette icon
 (http_request, send_mail, receive_mail), AI, processes (call_process, for_each) and scripts (run_bash_ps, admin only).
 The **Legend** in the bottom-left corner of the canvas lists the colours. A colour set on a shape in the diagram
 overrides its category colour.
+The **Process data** box in the top-right corner shows the process's data keys and values (as last loaded or saved
+on the Data tab; values a run writes show after reopening the Properties tab).
+Under each element a small badge shows what it reads and writes, e.g. `in: url ← api_url, token` and
+`out: status → http_status`. **Data flow** in the toolbar turns dashed lines on or off that run from the element
+that writes a data key (an output, a set_data row, a start parameter) to each element that reads it (a data input,
+`${key}` in a text, calculation or condition, a stop's return value), labelled with the keys.
 
 What else is included:
 
 - **Dashboard:** host CPU, memory, load and disk; the server's own memory; run counts; running processes;
   recent runs.
+- **Help:** the Help page in the menu explains the editor, the data and every element; the **?** at a
+  heading of the editor's Properties tab opens it at that element.
 - **Run log:** for every run, each step with its inputs, outputs, error and duration.
 - **Versions:** every save is kept as a version. The editor's History tab lists them, shows one read-only and
   restores it; a deleted process can be undeleted by an admin.
@@ -380,13 +388,22 @@ What an element reads from and writes to the process data is its parameter mappi
 
 ### Parameters
 
-Each element has inputs and outputs, mapped per element in the editor's Inputs and Outputs cards. Set data has one
-Values to set card instead, where the sources `text`, `data` and `calc` are called value, copy of data key and
-calculation.
+Each element has inputs and outputs, mapped per element in the editor's Properties tab. Right under the element's
+name it lists each input and output with its mapping as text (`← customer_email`, `= “Hello” (fixed text)`,
+`→ http_status`, `not saved`) and a select to read it from, or save it to, a data key. **Values and advanced**
+(collapsed below) is where fixed texts and calculations are typed and inputs and outputs are added; Set data's rows
+there have the kinds fixed value, copy of data key and calculation.
+**Open large view**, the **Map data** entry of an element's context pad, or a double-click on the element opens the
+same mapping as three columns, inputs, data keys and outputs, with an arrow for each data key an input reads or an
+output saves to. Drag a key onto a port (or a port onto a key), or select a port and then a key; ✕ disconnects.
+A switch shows, read-only, the data keys its branch conditions read. As the double-click opens the mapping, a task's
+name is edited with the E key (an event's or gateway's name: double-click its label).
 
 | Element | Inputs | Outputs |
 |---|---|---|
 | if, else | `condition` (text only) | none (the result is in the step log) |
+| start, timer start | none | user-named: the parameters, data keys the process expects (key = name) |
+| stop | user-named: the return values, each from a data key | none |
 | switch | none: the conditions are on the outgoing flows | none (the step log has each condition and result, and the flow taken) |
 | send_mail | `to`, `subject`, `body` | `status` (`sent`) |
 | run_bash_ps | `script` (text only, required), plus any user-named inputs → `RUNNER_<NAME>` | `stdout` (trailing newlines cut), `stderr`, `exitCode`, `kv:<name>`, `kv:*` |
@@ -403,6 +420,9 @@ calculation.
 - An input comes from a data key (`source="data"`; a missing key fails the step) or is a text
   (`source="text"`) in which `${key}` is replaced by a data value. The script and the condition are text only and
   used as written (see above).
+- The parameters of a start and the return values of a stop are a note for whoever calls the process: the engine
+  ignores them (a run writes no parameter, and a missing return value does not fail it). When a call_process or
+  for_each names the process, the editor offers them as names for its new inputs and outputs.
 - Nothing is written to the data unless it is mapped: each output is saved to the data key it is mapped to.
   `kv:<name>` is the value of the line `<name>=value` in stdout or the reply (not written when there is none);
   `kv:*` saves every `key=value` line (key a valid data key) under its own name. A mapped output wins over a

@@ -13,9 +13,13 @@ type ioSpec struct {
 	in, out []string
 	// raw is the input passed on as written, without ${key} expansion and only from text: the script
 	// (data reaches it through env vars) and the condition (evalCond expands each operand).
-	raw      string
-	extraIn  bool // user-named inputs: env vars of a script, callee data keys of a call or for_each
-	extraOut bool // user-named outputs: callee data keys of a call or for_each
+	raw string
+	// extraIn: user-named inputs: env vars of a script, callee data keys of a call or for_each, the declared
+	// return values of a stop (editor only: a stop resolves no inputs).
+	extraIn bool
+	// extraOut: user-named outputs: callee data keys of a call or for_each, the declared parameters of a start
+	// (editor only: a plain or timer start writes no outputs).
+	extraOut bool
 	kv       bool // kv:<name> and kv:* outputs from the key=value lines of the output text
 	// outPrefixes are user-named outputs <prefix><name> picked from the result (json: and header: of
 	// http_request and webhook_start, the latter's query:, for_each's collect:).
@@ -29,6 +33,9 @@ type ioSpec struct {
 }
 
 var ioSpecs = map[string]ioSpec{
+	// The parameters a process expects and the values it returns, declared for the editor (README "Parameters").
+	"start":        {extraOut: true},
+	"stop":         {extraIn: true},
 	"if":           {in: []string{"condition"}, raw: "condition"},
 	"else":         {in: []string{"condition"}, raw: "condition"},
 	"send_mail":    {in: []string{"to", "subject", "body"}, out: []string{"status"}},

@@ -1,6 +1,7 @@
 import {
   AfterViewInit,
   Component,
+  computed,
   ElementRef,
   inject,
   input,
@@ -17,7 +18,8 @@ import { firstValueFrom } from 'rxjs';
 // with bpmn:ScriptTask#script, bpmn:Assignment#from and bpmn:Expression#body (a timer's timeCycle), which moddle
 // rejects. Undeclared namespaced attributes live in $attrs, where the conversion on load reads them.
 import runnerModdle from '../../assets/runner-moddle.json';
-import { Api, errorText, ProcessSummary, ProcessVersion, SecretInfo, Settings } from '../api';
+import { Api, Data, errorText, ProcessSummary, ProcessVersion, SecretInfo, Settings } from '../api';
+import { HelpLink } from '../help/help-link';
 import {
   globalDefault,
   PROCESS_SETTINGS,
@@ -25,9 +27,13 @@ import {
   SettingField,
   SettingSection,
 } from '../setting-fields';
+import { Contract, contractOf, dataUse } from './data-flow';
+import { DataOverlay } from './data-overlay';
 import { STYLES } from './element-style';
 import { gridLinesModule } from './grid-lines';
 import { HistoryPanel } from './history-panel';
+import { ioBadgesModule } from './io-badges';
+import { IoMapper } from './io-mapper';
 import { IoPanel } from './io-panel';
 import { ProcessData } from './process-data';
 import { ProcessLog } from './process-log';
@@ -100,7 +106,18 @@ interface FlowSelection extends Target {
 
 @Component({
   selector: 'app-editor',
-  imports: [FormsModule, RouterLink, ProcessData, ProcessLog, IoPanel, HistoryPanel, WebhookPanel],
+  imports: [
+    FormsModule,
+    RouterLink,
+    ProcessData,
+    ProcessLog,
+    IoPanel,
+    IoMapper,
+    DataOverlay,
+    HistoryPanel,
+    WebhookPanel,
+    HelpLink,
+  ],
   template: `
     <div class="toolbar">
       <input
@@ -129,6 +146,14 @@ interface FlowSelection extends Target {
       @if (id() !== 'new') {
         <a class="btn btn-ghost" [routerLink]="['/processes', id(), 'runs']">Runs</a>
       }
+      <button
+        class="btn btn-ghost"
+        [attr.aria-pressed]="dataFlow()"
+        title="Dashed lines from the element that writes a data key to each element that reads it"
+        (click)="toggleDataFlow()"
+      >
+        Data flow
+      </button>
       <span class="msg" aria-live="polite">{{ message() }}</span>
       @if (error()) {
         <span class="error" role="alert">{{ error() }}</span>
@@ -148,7 +173,7 @@ interface FlowSelection extends Target {
       </div>
     }
     <div class="editor">
-      <!-- bpmn-js appends its canvas after the legend, which floats above it in the bottom-left corner. -->
+      <!-- bpmn-js appends its canvas after the legend (bottom left) and data (top right), which float above it. -->
       <div #canvas class="canvas" [class.read-only]="!!viewing()">
         <details class="legend" open>
           <summary>Legend</summary>
@@ -161,6 +186,9 @@ interface FlowSelection extends Target {
             }
           </ul>
         </details>
+        @if (data(); as d) {
+          <app-data-overlay [data]="d" />
+        }
       </div>
       <aside class="panel" [class.wide]="tab() === 'log'">
         <div class="tabs" role="tablist">
@@ -201,12 +229,22 @@ interface FlowSelection extends Target {
           @if (id() === 'new') {
             <p class="empty">Save the process first.</p>
           } @else if (tab() === 'data') {
-            <app-process-data [processId]="id()" />
+            <app-process-data [processId]="id()" (saved)="data.set($event)" />
           } @else {
             <app-process-log [processId]="id()" />
           }
         } @else if (selected(); as sel) {
-          <h3>{{ sel.def.title }}</h3>
+          <h3>{{ sel.def.title }} <app-help-link [type]="sel.def.type" [title]="sel.def.title" /></h3>
+          <!-- One mapper for every runner element, also opened from the canvas (mapData); a switch's is read-only. -->
+          <app-io-mapper
+            [def]="sel.def"
+            [io]="sel.io"
+            [keys]="dataKeys()"
+            [disabled]="!api.canEdit() || sel.def.type === 'switch'"
+            [(open)]="mapping"
+            (changed)="writeIo(sel, $event)"
+            (editValues)="showValues()"
+          />
           @for (f of sel.def.fields; track f) {
             @if (fieldLabel(sel, f); as label) {
               <label>
@@ -312,25 +350,37 @@ interface FlowSelection extends Target {
                 <li class="empty">No outgoing flows yet.</li>
               }
             </ol>
-          } @else if (hasParams(sel.def)) {
-            @if (sel.def.type === 'webhook_start') {
+            @if (sel.io.in.length) {
               <p class="hint">
-                A POST to the process's webhook URL starts a run and fills these outputs. Create the
-                URL and turn it on in Process settings → Webhook.
+                The conditions read the data keys
+                @for (i of sel.io.in; track i.name) {
+                  <code>{{ i.name }}</code>
+                }
               </p>
             }
-            <app-io-panel
-              [def]="sel.def"
-              [io]="sel.io"
-              [keys]="dataKeys()"
-              [disabled]="!api.canEdit()"
-              (changed)="writeIo(sel, $event)"
-            />
-          } @else if (!sel.def.fields.length) {
-            <p class="empty">No settings.</p>
+          } @else if (sel.def.type === 'webhook_start') {
+            <p class="hint">
+              A POST to the process's webhook URL starts a run and fills these outputs. Create the URL
+              and turn it on in Process settings → Webhook.
+            </p>
+          }
+          @if (hasParams(sel.def)) {
+            <details #values class="settings-card">
+              <summary class="settings-card-title">Values and advanced</summary>
+              <p class="hint io-hint">Fixed texts, calculations, and adding inputs and outputs.</p>
+              <app-io-panel
+                [def]="sel.def"
+                [io]="sel.io"
+                [keys]="dataKeys()"
+                [suggestIn]="callee().params"
+                [suggestOut]="callee().returns"
+                [disabled]="!api.canEdit()"
+                (changed)="writeIo(sel, $event)"
+              />
+            </details>
           }
         } @else if (flowSel(); as fs) {
-          <h3>Switch branch</h3>
+          <h3>Switch branch <app-help-link type="switch" title="Switch branch" /></h3>
           <label class="check">
             <input
               type="checkbox"
@@ -360,7 +410,7 @@ interface FlowSelection extends Target {
             />
           </label>
         } @else if (processSel(); as ps) {
-          <h3>Process settings</h3>
+          <h3>Process settings <app-help-link title="Process settings" /></h3>
           @for (section of settings; track section.title) {
             <details class="settings-card" [open]="hasValue(ps, section.fields)">
               <summary class="settings-card-title">{{ section.title }}</summary>
@@ -439,7 +489,7 @@ interface FlowSelection extends Target {
             </details>
           }
         } @else if (commentSel()) {
-          <h3>Comment</h3>
+          <h3>Comment <app-help-link type="comment" title="Comment" /></h3>
           <p class="empty">
             Double-click the comment to edit its text. The engine ignores comments.
           </p>
@@ -457,6 +507,7 @@ export class Editor implements AfterViewInit, OnDestroy {
   readonly id = input.required<string>();
   private canvas = viewChild.required<ElementRef<HTMLElement>>('canvas');
   private history = viewChild(HistoryPanel);
+  private values = viewChild<ElementRef<HTMLDetailsElement>>('values');
   private modeler?: Modeler;
   private savedId = '';
 
@@ -481,8 +532,18 @@ export class Editor implements AfterViewInit, OnDestroy {
   globals = signal<Settings>({});
   /** Targets for call_process. */
   processes = signal<ProcessSummary[]>([]);
-  /** Keys of this process's data, offered in the parameter mapping. */
-  dataKeys = signal<string[]>([]);
+  /** This process's data, shown on the canvas; null until loaded or saved on the Data tab. */
+  data = signal<Data | null>(null);
+  /** The declared parameters and return values of the process the selected call runs, offered as names. */
+  callee = signal<Contract>({ params: [], returns: [] });
+  /** The process id callee is loaded (or loading) for. */
+  private calleeId = '';
+  /** Whether the mapping dialog of the selected element is open. */
+  mapping = signal(false);
+  /** Whether the data-flow lines are shown on the canvas. */
+  dataFlow = signal(true);
+  /** Its keys, offered in the parameter mapping. */
+  dataKeys = computed(() => Object.keys(this.data() ?? {}).sort((a, b) => a.localeCompare(b)));
   busy = signal(false);
   /** Save stays off until the diagram is imported, so a failed load cannot overwrite the stored XML. */
   loaded = signal(false);
@@ -500,10 +561,13 @@ export class Editor implements AfterViewInit, OnDestroy {
   hookUrl = signal('');
 
   async ngAfterViewInit() {
-    const runner: RunnerConfig = { allowScript: this.api.isAdmin() };
+    const runner: RunnerConfig = {
+      allowScript: this.api.isAdmin(),
+      mapData: (element: Element) => this.mapData(element),
+    };
     this.modeler = new Modeler({
       container: this.canvas().nativeElement,
-      additionalModules: [gridLinesModule, runnerModule, runnerRendererModule],
+      additionalModules: [gridLinesModule, runnerModule, runnerRendererModule, ioBadgesModule],
       moddleExtensions: { runner: runnerModdle },
       runner,
     });
@@ -543,7 +607,7 @@ export class Editor implements AfterViewInit, OnDestroy {
         xml = p.xml;
       }
       await this.importDiagram(xml);
-      this.loadKeys();
+      this.loadData();
       this.loaded.set(true);
     } catch (e) {
       this.error.set('Could not load the process: ' + errorText(e));
@@ -563,6 +627,8 @@ export class Editor implements AfterViewInit, OnDestroy {
         .getAll()
         .map((e) => e.businessObject as ModdleElement),
     );
+    // The conversion is no command, so the badges and lines are drawn once it is done.
+    this.dataFlowView().refresh();
     this.select([]);
   }
 
@@ -631,24 +697,56 @@ export class Editor implements AfterViewInit, OnDestroy {
     }
   }
 
-  /** Opens the Properties tab with fresh data keys: they may have been edited on the Data tab. */
+  /** Opens the Properties tab with fresh data: it may have been edited on the Data tab. */
   protected showProps() {
     this.tab.set('props');
-    this.loadKeys();
+    this.loadData();
   }
 
-  private loadKeys() {
+  private loadData() {
     if (this.id() === 'new') return;
     this.api.processData(this.id()).subscribe({
-      next: (d) => this.dataKeys.set(Object.keys(d).sort()),
-      error: (e) => this.error.set('Could not load the data keys: ' + errorText(e)),
+      next: (d) => this.data.set(d),
+      error: (e) => this.error.set('Could not load the process data: ' + errorText(e)),
     });
+  }
+
+  private dataFlowView() {
+    return this.modeler!.get<{ refresh(): void; showLines(on: boolean): void }>('runnerDataFlow');
+  }
+
+  protected toggleDataFlow() {
+    this.dataFlow.update((on) => !on);
+    this.dataFlowView().showLines(this.dataFlow());
+  }
+
+  /** Opens the mapping of element from the canvas: selected, on the Properties tab (with fresh data keys). */
+  private mapData(element: Element) {
+    if (this.viewing()) return; // the canvas is read-only then, and the Properties tab off
+    this.showProps();
+    this.modeler!.get<{ select(e: Element): void }>('selection').select(element);
+    this.mapping.set(true);
+  }
+
+  /** "Fixed text…" in the mapper: opens Values and advanced, where the text is typed. */
+  protected showValues() {
+    const details = this.values()?.nativeElement;
+    if (details) details.open = true;
   }
 
   private select(elements: Element[]) {
     const def = elements.length === 1 ? runnerTypeOf(elements[0].businessObject) : undefined;
-    const io = () => readIo(elements[0].businessObject) ?? { in: [], out: [] };
+    // No mapper is shown without a runner element, so the next one must not open by itself.
+    if (!def) this.mapping.set(false);
+    const bo = elements[0]?.businessObject as ModdleElement;
+    // A switch has no io: its mapper shows the keys its branch conditions read, read-only.
+    const io = () =>
+      def?.type === 'switch'
+        ? { in: dataUse(bo).reads.map((k) => ({ name: k, source: 'data', value: k })), out: [] }
+        : (readIo(bo) ?? { in: [], out: [] });
     this.selected.set(def ? { element: elements[0], def, io: io() } : null);
+    if (def?.type === 'call_process' || def?.type === 'for_each')
+      this.loadCallee(bo.get('runner:process') ?? '');
     // A flow is also selected through its label.
     const flow =
       elements.length === 1 ? ((elements[0] as Label).labelTarget ?? elements[0]) : undefined;
@@ -660,6 +758,24 @@ export class Editor implements AfterViewInit, OnDestroy {
     const showSettings = elements.length === 0 || (elements.length === 1 && elements[0] === root);
     this.processSel.set(showSettings ? { element: root } : null);
     this.commentSel.set(elements.length === 1 && elements[0].type === 'bpmn:TextAnnotation');
+  }
+
+  /** Loads the contract of the called process id once per id; a late answer for an earlier id is dropped. */
+  private loadCallee(id: string) {
+    if (id === this.calleeId) return;
+    this.calleeId = id;
+    this.callee.set({ params: [], returns: [] });
+    if (!id) return;
+    this.api.process(id).subscribe({
+      next: (p) => {
+        if (this.calleeId === id) this.callee.set(contractOf(p.xml));
+      },
+      error: (e) => {
+        if (this.calleeId !== id) return;
+        this.calleeId = ''; // the next selection tries again
+        this.error.set('Could not load the called process: ' + errorText(e));
+      },
+    });
   }
 
   /** A settings card starts open when any of its fields is set. */

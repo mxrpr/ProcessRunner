@@ -99,6 +99,16 @@
     "extraInputs": true,
     "assign": true
   },
+  "start": {
+    "inputs": [],
+    "outputs": [],
+    "extraOutputs": true
+  },
+  "stop": {
+    "inputs": [],
+    "outputs": [],
+    "extraInputs": true
+  },
   "transform": {
     "inputs": [
       "value"

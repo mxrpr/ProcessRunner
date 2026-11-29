@@ -1,4 +1,4 @@
-# How to configure ProcessRunner
+# How to configure Process Runner
 
 [Back to README](../README.md)
 
@@ -153,7 +153,7 @@ limit, see [Logging](#logging). The image's `HEALTHCHECK` already calls `/health
 
 ```ini
 [Unit]
-Description=ProcessRunner
+Description=Process Runner
 After=network.target
 
 [Service]

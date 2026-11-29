@@ -1,4 +1,4 @@
-import { Component, inject, input, OnInit, signal } from '@angular/core';
+import { Component, inject, input, OnInit, output, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Api, Data, errorText } from '../api';
 
@@ -91,6 +91,8 @@ export function rowsToData(rows: Row[]): Data | string {
 export class ProcessData implements OnInit {
   protected api = inject(Api);
   readonly processId = input.required<string>();
+  /** The data just stored, after each successful save. */
+  readonly saved = output<Data>();
   rows = signal<Row[]>([]);
   /** The table stays hidden until the load succeeded, so a failed load cannot be saved over the stored data. */
   loaded = signal(false);
@@ -123,7 +125,10 @@ export class ProcessData implements OnInit {
     this.error.set('');
     this.message.set('');
     this.api.saveProcessData(this.processId(), data).subscribe({
-      next: () => this.message.set('Saved at ' + new Date().toLocaleTimeString()),
+      next: () => {
+        this.message.set('Saved at ' + new Date().toLocaleTimeString());
+        this.saved.emit(data);
+      },
       error: (e) => this.error.set(errorText(e)),
     });
   }

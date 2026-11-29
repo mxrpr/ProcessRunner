@@ -70,19 +70,23 @@ describe('RUNNER_TYPES', () => {
       t.inputs.length > 0 ||
       t.outputs.length > 0 ||
       !!(t.extraInputs || t.extraOutputs || t.kv || t.outputPrefixes || t.assign);
+    const spec = (t: RunnerTypeDef) => ({
+      inputs: t.inputs.map((i) => i.name),
+      outputs: t.outputs,
+      raw: t.inputs.find((i) => i.raw)?.name,
+      extraInputs: t.extraInputs,
+      extraOutputs: t.extraOutputs,
+      kv: t.kv,
+      outputPrefixes: t.outputPrefixes,
+      assign: t.assign,
+    });
+    // A timer start is a start in the backend (its timer definition is not a type of its own).
+    const byType = (type: string) => RUNNER_TYPES.find((t) => t.type === type)!;
+    expect(spec(byType('timer_start'))).toEqual(spec(byType('start')));
     const params = Object.fromEntries(
-      RUNNER_TYPES.filter(mapped).map((t) => [
+      RUNNER_TYPES.filter((t) => mapped(t) && t.type !== 'timer_start').map((t) => [
         t.type,
-        {
-          inputs: t.inputs.map((i) => i.name),
-          outputs: t.outputs,
-          raw: t.inputs.find((i) => i.raw)?.name,
-          extraInputs: t.extraInputs,
-          extraOutputs: t.extraOutputs,
-          kv: t.kv,
-          outputPrefixes: t.outputPrefixes,
-          assign: t.assign,
-        },
+        spec(t),
       ]),
     );
     expect(params).toEqual(ioSpecs);

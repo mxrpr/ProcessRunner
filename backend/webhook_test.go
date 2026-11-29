@@ -74,7 +74,7 @@ func TestParseWebhookStart(t *testing.T) {
 		t.Errorf("plain start = %+v (%v)", g, err)
 	}
 	for name, c := range map[string]struct{ xml, want string }{
-		"plain start with outputs": {doc(withIO("startEvent", "start", "", out("body", "b")), stop, flow("start", "stop")), `has no output "body"`},
+		"plain start with outputs": {doc(withIO("startEvent", "start", "", out("json:a", "b")), stop, flow("start", "stop")), `has no output "json:a"`},
 		"unknown output":           {hookXML("", []string{out("status", "s")}), `has no output "status"`},
 		"timer and message": {doc(`<bpmn:startEvent id="start"><bpmn:timerEventDefinition><bpmn:timeCycle>1m</bpmn:timeCycle></bpmn:timerEventDefinition><bpmn:messageEventDefinition/></bpmn:startEvent>`,
 			stop, flow("start", "stop")), "cannot be both"},
