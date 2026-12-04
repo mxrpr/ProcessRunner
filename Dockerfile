@@ -1,7 +1,7 @@
 # Builds the Angular UI and the Go server into one image.
 # docker build -t process-runner . && docker run -d -p 8080:8080 -v process-runner-data:/data process-runner
 
-FROM node:24-bookworm-slim AS ui
+FROM node:26-bookworm-slim AS ui
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
